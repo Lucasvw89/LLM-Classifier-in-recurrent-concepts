@@ -18,12 +18,14 @@ class LLMSelector:
         allow_python: bool = False,
         max_python_execs: int = 4,
         python_timeout_sec: float = 5.0,
+        float_decimals: int = 3,
     ) -> None:
         self.client = client
         self._name = name
         self.allow_python = allow_python
         self.max_python_execs = max_python_execs
         self.python_timeout_sec = python_timeout_sec
+        self.float_decimals = float_decimals
 
     @property
     def name(self) -> str:
@@ -38,6 +40,7 @@ class LLMSelector:
             request,
             allow_python=self.allow_python,
             max_python_execs=self.max_python_execs,
+            float_decimals=self.float_decimals,
         )
         valid_ids = {c.neutral_id for c in request.candidates}
 
@@ -45,6 +48,7 @@ class LLMSelector:
         total_completion_tokens = 0
         traces: list[PythonExecutionTrace] = []
         raw_responses: list[str] = []
+        reported_model = ""
         parse_retries = 0
         max_turns = (self.max_python_execs + 2) if self.allow_python else 2
 
@@ -52,6 +56,8 @@ class LLMSelector:
             resp = self.client.chat(messages)
             total_prompt_tokens += resp.prompt_tokens
             total_completion_tokens += resp.completion_tokens
+            if resp.reported_model:
+                reported_model = resp.reported_model
             raw_responses.append(resp.text)
 
             allow_python_now = self.allow_python and (len(traces) < self.max_python_execs)
@@ -77,6 +83,7 @@ class LLMSelector:
                         python_traces=traces,
                         fallback_used=True,
                         error=f"Parse failure after retry: {exc}",
+                        model_version=reported_model,
                     )
                 extra = " Do NOT emit PYTHON anymore." if not allow_python_now else ""
                 messages.append(
@@ -102,6 +109,7 @@ class LLMSelector:
                     used_python=bool(traces),
                     python_traces=traces,
                     fallback_used=False,
+                    model_version=reported_model,
                 )
 
             # Handle PYTHON action
@@ -130,8 +138,8 @@ class LLMSelector:
                 )
             else:
                 result_parts.append(
-                    "Python execution limit reached (4/4). Do NOT emit PYTHON. "
-                    "You MUST return final JSON (REUSE or NEW) now."
+                    f"Python execution limit reached ({self.max_python_execs}/{self.max_python_execs}). "
+                    "Do NOT emit PYTHON. You MUST return final JSON (REUSE or NEW) now."
                 )
             messages.append({"role": "user", "content": "\n\n".join(result_parts)})
 
@@ -147,4 +155,5 @@ class LLMSelector:
             python_traces=traces,
             fallback_used=True,
             error="Exceeded maximum conversation turns without final decision.",
+            model_version=reported_model,
         )

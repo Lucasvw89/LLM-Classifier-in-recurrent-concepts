@@ -4,7 +4,7 @@ import json
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 
 @dataclass(frozen=True)
@@ -15,6 +15,7 @@ class LLMResponse:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     latency_ms: float = 0.0
+    reported_model: str = ""
 
 
 class LLMClient(Protocol):
@@ -22,6 +23,23 @@ class LLMClient(Protocol):
 
     def chat(self, messages: list[dict[str, str]]) -> LLMResponse:
         ...
+
+
+def _is_retryable_error(exc: Exception) -> bool:
+    name = type(exc).__name__
+    if name in {"AuthenticationError", "PermissionDeniedError", "BadRequestError", "NotFoundError"}:
+        return False
+    if name in {
+        "RateLimitError",
+        "APITimeoutError",
+        "APIConnectionError",
+        "InternalServerError",
+        "TimeoutError",
+        "ConnectionError",
+    }:
+        return True
+    status_code = getattr(exc, "status_code", None)
+    return isinstance(status_code, int) and (status_code == 429 or status_code >= 500)
 
 
 class OpenAICompatibleClient:
@@ -35,35 +53,61 @@ class OpenAICompatibleClient:
         temperature: float = 0.0,
         max_tokens: int = 1024,
         timeout_sec: float = 60.0,
+        max_retries: int = 3,
+        retry_backoff_sec: float = 1.0,
+        client_override: Any | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
-        from openai import OpenAI
-
         self.model = model
         self.temperature = temperature
         self.max_tokens = max_tokens
-        self._client = OpenAI(
-            base_url=base_url,
-            api_key=api_key,
-            timeout=timeout_sec,
-        )
+        self.max_retries = max(0, max_retries)
+        self.retry_backoff_sec = retry_backoff_sec
+        self._sleep_fn = sleep_fn
+
+        if client_override is not None:
+            self._client = client_override
+        else:
+            from openai import OpenAI
+
+            self._client = OpenAI(
+                base_url=base_url,
+                api_key=api_key,
+                timeout=timeout_sec,
+            )
 
     def chat(self, messages: list[dict[str, str]]) -> LLMResponse:
-        start = time.perf_counter()
-        resp = self._client.chat.completions.create(
-            model=self.model,
-            messages=messages,  # type: ignore[arg-type]
-            temperature=self.temperature,
-            max_tokens=self.max_tokens,
-        )
-        latency_ms = (time.perf_counter() - start) * 1000.0
-        text = resp.choices[0].message.content or ""
-        usage = resp.usage
-        return LLMResponse(
-            text=text,
-            prompt_tokens=int(usage.prompt_tokens) if usage else 0,
-            completion_tokens=int(usage.completion_tokens) if usage else 0,
-            latency_ms=latency_ms,
-        )
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            start = time.perf_counter()
+            try:
+                resp = self._client.chat.completions.create(
+                    model=self.model,
+                    messages=messages,  # type: ignore[arg-type]
+                    temperature=self.temperature,
+                    max_tokens=self.max_tokens,
+                )
+                latency_ms = (time.perf_counter() - start) * 1000.0
+                text = resp.choices[0].message.content or ""
+                usage = resp.usage
+                reported = getattr(resp, "model", None) or self.model
+                return LLMResponse(
+                    text=text,
+                    prompt_tokens=int(usage.prompt_tokens) if usage else 0,
+                    completion_tokens=int(usage.completion_tokens) if usage else 0,
+                    latency_ms=latency_ms,
+                    reported_model=str(reported),
+                )
+            except Exception as exc:
+                last_exc = exc
+                if attempt >= self.max_retries or not _is_retryable_error(exc):
+                    raise
+                delay = self.retry_backoff_sec * (2**attempt)
+                if delay > 0:
+                    self._sleep_fn(delay)
+
+        assert last_exc is not None
+        raise last_exc
 
 
 _PREDS_SECTION_RE = re.compile(
@@ -133,6 +177,7 @@ class MockLLMClient:
                 prompt_tokens=max(1, len(user_prompt) // 4),
                 completion_tokens=80,
                 latency_ms=2.0,
+                reported_model="mock-llm",
             )
 
         # If Python ran, read the JSON printed by our script from the latest tool message.
@@ -168,4 +213,5 @@ class MockLLMClient:
             prompt_tokens=max(1, len(user_prompt) // 4),
             completion_tokens=35,
             latency_ms=1.5,
+            reported_model="mock-llm",
         )

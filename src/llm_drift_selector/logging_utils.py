@@ -5,10 +5,11 @@ import json
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from llm_drift_selector.eval.experiment1 import DecisionLogRecord, SelectorSummary
-from llm_drift_selector.eval.multi_seed import MultiSeedResult, MultiSeedSummary
+if TYPE_CHECKING:
+    from llm_drift_selector.eval.experiment1 import DecisionLogRecord, SelectorSummary
+    from llm_drift_selector.eval.multi_seed import MultiSeedResult, MultiSeedSummary
 
 
 def _write_csv(path: Path, items: list[Any]) -> None:
@@ -20,6 +21,32 @@ def _write_csv(path: Path, items: list[Any]) -> None:
         writer.writeheader()
         for item in items:
             writer.writerow(asdict(item))
+
+
+def append_decision_jsonl(decisions_path: Path, record: DecisionLogRecord) -> None:
+    """Append and flush a single decision record for crash-safe incremental checkpointing."""
+    decisions_path.parent.mkdir(parents=True, exist_ok=True)
+    with decisions_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(asdict(record)) + "\n")
+        f.flush()
+
+
+def load_decision_jsonl(decisions_path: Path) -> list[DecisionLogRecord]:
+    """Load persisted decision records from a JSONL checkpoint file."""
+    from llm_drift_selector.eval.experiment1 import DecisionLogRecord
+
+    if not decisions_path.exists():
+        return []
+    records: list[DecisionLogRecord] = []
+    with decisions_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            raw = json.loads(line)
+            raw.setdefault("model_version", "")
+            records.append(DecisionLogRecord(**raw))
+    return records
 
 
 def save_run_artifacts(

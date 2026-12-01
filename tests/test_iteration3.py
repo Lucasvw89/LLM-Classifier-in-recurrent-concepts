@@ -1,0 +1,153 @@
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from llm_drift_selector.eval.multi_seed import run_experiment1_multi_seed
+from llm_drift_selector.logging_utils import load_decision_jsonl
+from llm_drift_selector.selectors.baselines import AlwaysNewSelector
+from llm_drift_selector.selectors.llm_client import MockLLMClient, OpenAICompatibleClient
+from llm_drift_selector.selectors.llm_selector import LLMSelector
+from llm_drift_selector.selectors.prompts import (
+    build_selection_messages,
+    get_prompt_fingerprint,
+    parse_llm_action,
+    strip_reasoning_blocks,
+)
+from llm_drift_selector.streams.stagger import build_stagger_stream
+from llm_drift_selector.types import CandidateView, SelectionRequest, StreamExample
+
+
+def test_strip_reasoning_blocks_and_parse_qwen3_think_tags() -> None:
+    raw = (
+        '<think>\nMaybe {"action": "NEW"}? Wait, cand_1a2b has 0 errors.\n</think>\n'
+        '```json\n{"action": "REUSE", "candidate_id": "cand_1a2b", "reason": "best match"}\n```'
+    )
+    cleaned = strip_reasoning_blocks(raw)
+    assert "<think>" not in cleaned
+    parsed = parse_llm_action(raw, valid_candidate_ids={"cand_1a2b", "cand_9f00"}, allow_python=True)
+    assert parsed.action == "REUSE"
+    assert parsed.candidate_id == "cand_1a2b"
+
+
+def test_prompt_fingerprint_differs_by_mode_and_float_decimals() -> None:
+    assert get_prompt_fingerprint(False) != get_prompt_fingerprint(True)
+    assert get_prompt_fingerprint(True, 4) != get_prompt_fingerprint(True, 2)
+
+    req = SelectionRequest(
+        window_examples=[StreamExample(features={"f1": 1.23456}, label="AA")],
+        candidates=[
+            CandidateView(
+                neutral_id="cand_0001",
+                history_samples=[StreamExample(features={"f1": 9.87654}, label="CQ")],
+                window_predictions=["AA"],
+            )
+        ],
+        feature_names=["f1"],
+        class_values=["AA", "CQ"],
+    )
+    msg_d3 = build_selection_messages(req, allow_python=False, float_decimals=3)[1]["content"]
+    msg_d2 = build_selection_messages(req, allow_python=False, float_decimals=2)[1]["content"]
+    assert "1.235" in msg_d3 and "9.877" in msg_d3
+    assert "1.23" in msg_d2 and "9.88" in msg_d2
+    assert "1.235" not in msg_d2
+
+
+def test_openai_client_retries_transient_errors_and_captures_reported_model() -> None:
+    class RateLimitError(Exception):
+        status_code = 429
+
+    class AuthenticationError(Exception):
+        status_code = 401
+
+    attempts = {"count": 0}
+    sleeps: list[float] = []
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            attempts["count"] += 1
+            if attempts["count"] < 3:
+                raise RateLimitError("rate limited")
+            return SimpleNamespace(
+                model="qwen3-32b-instruct-fp8",
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"action":"NEW"}'))],
+                usage=SimpleNamespace(prompt_tokens=120, completion_tokens=15),
+            )
+
+    fake_sdk = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
+    client = OpenAICompatibleClient(
+        model="Qwen/Qwen3-32B",
+        max_retries=3,
+        retry_backoff_sec=0.5,
+        client_override=fake_sdk,
+        sleep_fn=sleeps.append,
+    )
+    resp = client.chat([{"role": "user", "content": "hi"}])
+    assert attempts["count"] == 3
+    assert sleeps == [0.5, 1.0]
+    assert resp.reported_model == "qwen3-32b-instruct-fp8"
+    assert resp.prompt_tokens == 120
+
+    # Non-retryable auth errors fail immediately with 0 retries.
+    class FailAuthCompletions:
+        def create(self, **kwargs):
+            raise AuthenticationError("bad key")
+
+    auth_client = OpenAICompatibleClient(
+        model="gpt-6-sol",
+        max_retries=3,
+        client_override=SimpleNamespace(chat=SimpleNamespace(completions=FailAuthCompletions())),
+        sleep_fn=sleeps.append,
+    )
+    with pytest.raises(AuthenticationError):
+        auth_client.chat([{"role": "user", "content": "hi"}])
+
+
+def test_checkpoint_and_resume_skips_completed_decisions(tmp_path: Path) -> None:
+    calls = {"count": 0}
+    base_mock = MockLLMClient(reuse_error_threshold=0.25)
+
+    class CountingClient:
+        def chat(self, messages: list[dict[str, str]]):
+            calls["count"] += 1
+            return base_mock.chat(messages)
+
+    ckpt_dir = tmp_path / "run_ckpt"
+    selectors_1 = [
+        AlwaysNewSelector(),
+        LLMSelector(client=CountingClient(), name="counting_direct", allow_python=False),
+    ]
+    res1 = run_experiment1_multi_seed(
+        dataset_name="STAGGER",
+        split_name="dev",
+        seeds=[101, 102],
+        stream_builder=lambda s: build_stagger_stream(sequence=["A", "B", "A"], block_size=300, seed=s),
+        selectors=selectors_1,
+        window_size=32,
+        eval_horizon=200,
+        checkpoint_dir=ckpt_dir,
+    )
+    assert calls["count"] == 4  # 2 drifts * 2 seeds
+    loaded = load_decision_jsonl(ckpt_dir / "decisions.jsonl")
+    assert len(loaded) == len(res1.decision_logs) == 8
+
+    # Resume same checkpoint: 0 new LLM calls should be made!
+    calls["count"] = 0
+    selectors_2 = [
+        AlwaysNewSelector(),
+        LLMSelector(client=CountingClient(), name="counting_direct", allow_python=False),
+    ]
+    res2 = run_experiment1_multi_seed(
+        dataset_name="STAGGER",
+        split_name="dev",
+        seeds=[101, 102],
+        stream_builder=lambda s: build_stagger_stream(sequence=["A", "B", "A"], block_size=300, seed=s),
+        selectors=selectors_2,
+        window_size=32,
+        eval_horizon=200,
+        checkpoint_dir=ckpt_dir,
+    )
+    assert calls["count"] == 0
+    assert res2.decision_logs == res1.decision_logs

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import Any, Callable
 
 from llm_drift_selector.classifiers.base import (
     ClassifierFactory,
@@ -44,6 +44,7 @@ class DecisionLogRecord:
     error: str | None
     raw_response: str
     python_traces: list[dict[str, Any]]
+    model_version: str = ""
 
 
 @dataclass(frozen=True)
@@ -96,12 +97,19 @@ def run_experiment1(
     eval_horizon: int = 200,
     history_sample_size: int = 32,
     classifier_factory: ClassifierFactory | None = None,
+    existing_records: dict[tuple[str, int], DecisionLogRecord] | None = None,
+    on_decision: Callable[[DecisionLogRecord], None] | None = None,
 ) -> tuple[list[DecisionLogRecord], list[SelectorSummary]]:
-    """Run Experiment 1 (oracle drift timing) across all selectors on the exact same stream."""
+    """Run Experiment 1 (oracle drift timing) across all selectors on the exact same stream.
+
+    If `existing_records` maps `(selector_name, block_index)` to a previously completed
+    `DecisionLogRecord`, that decision is reused without invoking `selector.select`.
+    """
     if classifier_factory is None:
         default_lbl = stream.class_values[0] if stream.class_values else False
         classifier_factory = lambda: make_hoeffding_tree_classifier(default_label=default_lbl)
 
+    cached = existing_records or {}
     records_by_block: dict[int, list[StreamExample]] = defaultdict(list)
     for rec in stream.records:
         records_by_block[rec.block_index].append(rec.example)
@@ -120,21 +128,34 @@ def run_experiment1(
                     f"needs at least window_size + eval_horizon = {window_size + eval_horizon}"
                 )
 
+            pending_selectors = [
+                sel for sel in selectors if (sel.name, block.block_index) not in cached
+            ]
+
             window_examples = block_examples[:window_size]
             eval_examples = block_examples[window_size : window_size + eval_horizon]
             is_recurrence = block.context_id in seen_contexts
 
-            shuffle_seed = stream.seed * 10_000 + block.block_index
-            request, neutral_map = build_selection_request(
-                window_examples=window_examples,
-                snapshots=snapshots,
-                feature_names=stream.feature_names,
-                class_values=stream.class_values,
-                shuffle_seed=shuffle_seed,
-                categorical_features=stream.categorical_features,
-            )
+            request = None
+            neutral_map: dict[str, ClassifierSnapshot] = {}
+            if pending_selectors:
+                shuffle_seed = stream.seed * 10_000 + block.block_index
+                request, neutral_map = build_selection_request(
+                    window_examples=window_examples,
+                    snapshots=snapshots,
+                    feature_names=stream.feature_names,
+                    class_values=stream.class_values,
+                    shuffle_seed=shuffle_seed,
+                    categorical_features=stream.categorical_features,
+                )
 
             for selector in selectors:
+                cache_key = (selector.name, block.block_index)
+                if cache_key in cached:
+                    decision_logs.append(cached[cache_key])
+                    continue
+
+                assert request is not None
                 decision = selector.select(request)
 
                 if decision.action == "REUSE" and decision.chosen_neutral_id in neutral_map:
@@ -164,38 +185,40 @@ def run_experiment1(
                     else None
                 )
 
-                decision_logs.append(
-                    DecisionLogRecord(
-                        dataset=stream.dataset_name,
-                        seed=stream.seed,
-                        window_size=window_size,
-                        selector_name=selector.name,
-                        block_index=block.block_index,
-                        true_context=block.context_id,
-                        is_recurrence=is_recurrence,
-                        num_candidates=len(snapshots),
-                        action=decision.action,
-                        chosen_neutral_id=decision.chosen_neutral_id,
-                        chosen_snapshot_id=chosen_snapshot_id,
-                        chosen_context=chosen_context,
-                        recovered_same_context=recovered,
-                        false_reuse_on_first_occurrence=false_reuse,
-                        errors_next_200=errors_200,
-                        eval_horizon=eval_horizon,
-                        latency_ms=decision.latency_ms,
-                        prompt_tokens=decision.prompt_tokens,
-                        completion_tokens=decision.completion_tokens,
-                        used_python=decision.used_python,
-                        python_exec_count=len(decision.python_traces),
-                        python_failure_count=sum(
-                            1 for t in decision.python_traces if not t.success
-                        ),
-                        fallback_used=decision.fallback_used,
-                        error=decision.error,
-                        raw_response=decision.raw_response,
-                        python_traces=[_trace_to_dict(t) for t in decision.python_traces],
-                    )
+                record = DecisionLogRecord(
+                    dataset=stream.dataset_name,
+                    seed=stream.seed,
+                    window_size=window_size,
+                    selector_name=selector.name,
+                    block_index=block.block_index,
+                    true_context=block.context_id,
+                    is_recurrence=is_recurrence,
+                    num_candidates=len(snapshots),
+                    action=decision.action,
+                    chosen_neutral_id=decision.chosen_neutral_id,
+                    chosen_snapshot_id=chosen_snapshot_id,
+                    chosen_context=chosen_context,
+                    recovered_same_context=recovered,
+                    false_reuse_on_first_occurrence=false_reuse,
+                    errors_next_200=errors_200,
+                    eval_horizon=eval_horizon,
+                    latency_ms=decision.latency_ms,
+                    prompt_tokens=decision.prompt_tokens,
+                    completion_tokens=decision.completion_tokens,
+                    used_python=decision.used_python,
+                    python_exec_count=len(decision.python_traces),
+                    python_failure_count=sum(
+                        1 for t in decision.python_traces if not t.success
+                    ),
+                    fallback_used=decision.fallback_used,
+                    error=decision.error,
+                    raw_response=decision.raw_response,
+                    python_traces=[_trace_to_dict(t) for t in decision.python_traces],
+                    model_version=decision.model_version,
                 )
+                decision_logs.append(record)
+                if on_decision is not None:
+                    on_decision(record)
 
         # Train canonical end-of-block classifier so all selectors share identical snapshots.
         block_clf = classifier_factory()

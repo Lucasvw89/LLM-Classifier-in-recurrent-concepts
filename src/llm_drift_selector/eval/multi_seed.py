@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Sequence
 
 import numpy as np
 
 from llm_drift_selector.classifiers.base import ClassifierFactory
-from llm_drift_selector.eval.experiment1 import DecisionLogRecord, SelectorSummary, run_experiment1
+from llm_drift_selector.eval.experiment1 import DecisionLogRecord, run_experiment1
+from llm_drift_selector.logging_utils import append_decision_jsonl, load_decision_jsonl
 from llm_drift_selector.selectors.base import Selector
 from llm_drift_selector.streams.stagger import GeneratedStream
 
@@ -77,10 +79,30 @@ def run_experiment1_multi_seed(
     eval_horizon: int = 200,
     history_sample_size: int = 32,
     classifier_factory: ClassifierFactory | None = None,
+    checkpoint_dir: Path | None = None,
 ) -> MultiSeedResult:
-    """Execute Experiment 1 across multiple seeds, keeping identical streams across selectors."""
+    """Execute Experiment 1 across multiple seeds, keeping identical streams across selectors.
+
+    When `checkpoint_dir` is set, decisions are appended to `decisions.jsonl` as each completes,
+    and any previously saved `(seed, selector_name, block_index)` records are resumed without
+    re-invoking selectors.
+    """
     if not seeds:
         raise ValueError("seeds must be non-empty")
+
+    cached_by_seed: dict[int, dict[tuple[str, int], DecisionLogRecord]] = defaultdict(dict)
+    decisions_file: Path | None = None
+    if checkpoint_dir is not None:
+        decisions_file = checkpoint_dir / "decisions.jsonl"
+        for rec in load_decision_jsonl(decisions_file):
+            if rec.dataset == dataset_name and rec.window_size == window_size:
+                cached_by_seed[rec.seed][(rec.selector_name, rec.block_index)] = rec
+
+    on_decision_cb = (
+        (lambda rec, _p=decisions_file: append_decision_jsonl(_p, rec))
+        if decisions_file is not None
+        else None
+    )
 
     all_logs: list[DecisionLogRecord] = []
     per_seed_rows: list[PerSeedSummaryRow] = []
@@ -94,6 +116,8 @@ def run_experiment1_multi_seed(
             eval_horizon=eval_horizon,
             history_sample_size=history_sample_size,
             classifier_factory=classifier_factory,
+            existing_records=cached_by_seed.get(seed),
+            on_decision=on_decision_cb,
         )
         all_logs.extend(logs)
         for s in summaries:

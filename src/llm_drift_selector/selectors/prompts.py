@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -41,28 +42,43 @@ Response schema:
 - To train a new classifier: {"action": "NEW", "reason": "<short explanation>"}"""
 
 
-def _format_value(val: Any) -> str:
+def get_prompt_fingerprint(allow_python: bool, max_python_execs: int = 4) -> str:
+    """Return a short SHA-256 fingerprint of the frozen selection instruction template."""
+    fmt = (
+        PYTHON_RESPONSE_FORMAT.replace("{max_execs}", str(max_python_execs))
+        if allow_python
+        else DIRECT_RESPONSE_FORMAT
+    )
+    canonical = f"{GENERAL_SELECTION_INSTRUCTION}\n\n{fmt}"
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def _format_value(val: Any, float_decimals: int = 3) -> str:
     if isinstance(val, float):
-        return f"{val:.3f}"
+        return f"{val:.{float_decimals}f}"
     return str(val)
 
 
-def _examples_to_csv(examples: list[StreamExample], feature_names: list[str]) -> str:
+def _examples_to_csv(
+    examples: list[StreamExample],
+    feature_names: list[str],
+    float_decimals: int = 3,
+) -> str:
     header = ",".join([*feature_names, "label"])
     lines = [header]
     for ex in examples:
-        row = [_format_value(ex.features.get(f)) for f in feature_names]
-        row.append(_format_value(ex.label))
+        row = [_format_value(ex.features.get(f), float_decimals) for f in feature_names]
+        row.append(_format_value(ex.label, float_decimals))
         lines.append(",".join(row))
     return "\n".join(lines)
 
 
-def _predictions_to_csv(request: SelectionRequest) -> str:
+def _predictions_to_csv(request: SelectionRequest, float_decimals: int = 3) -> str:
     cand_ids = [c.neutral_id for c in request.candidates]
     lines = [",".join(["idx", "label", *cand_ids])]
     for idx, ex in enumerate(request.window_examples):
-        preds = [_format_value(c.window_predictions[idx]) for c in request.candidates]
-        lines.append(",".join([str(idx), _format_value(ex.label), *preds]))
+        preds = [_format_value(c.window_predictions[idx], float_decimals) for c in request.candidates]
+        lines.append(",".join([str(idx), _format_value(ex.label, float_decimals), *preds]))
     return "\n".join(lines)
 
 
@@ -70,6 +86,7 @@ def build_selection_messages(
     request: SelectionRequest,
     allow_python: bool,
     max_python_execs: int = 4,
+    float_decimals: int = 3,
 ) -> list[dict[str, str]]:
     """Build identical data prompts for Direct and Optional-Python conditions."""
     if allow_python:
@@ -87,14 +104,14 @@ def build_selection_messages(
     sections = [
         f"Candidate IDs: {', '.join(cand_ids)}",
         "### Current Window (labeled)\n"
-        + _examples_to_csv(request.window_examples, request.feature_names),
+        + _examples_to_csv(request.window_examples, request.feature_names, float_decimals),
         "### Candidate Predictions on Current Window\n"
-        + _predictions_to_csv(request),
+        + _predictions_to_csv(request, float_decimals),
     ]
     for cand in request.candidates:
         sections.append(
             f"### Historical Sample for {cand.neutral_id}\n"
-            + _examples_to_csv(cand.history_samples, request.feature_names)
+            + _examples_to_csv(cand.history_samples, request.feature_names, float_decimals)
         )
 
     user_msg = "\n\n".join(sections)
@@ -112,11 +129,17 @@ class ParsedAction:
     reason: str = ""
 
 
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 
 
+def strip_reasoning_blocks(raw_text: str) -> str:
+    """Remove `<think>...</think>` blocks emitted by reasoning models like Qwen3."""
+    return _THINK_BLOCK_RE.sub("", raw_text).strip()
+
+
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
-    text = raw_text.strip()
+    text = strip_reasoning_blocks(raw_text)
     try:
         obj = json.loads(text)
         if isinstance(obj, dict):

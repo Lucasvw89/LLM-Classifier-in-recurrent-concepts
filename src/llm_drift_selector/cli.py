@@ -22,6 +22,7 @@ from llm_drift_selector.selectors.baselines import (
 )
 from llm_drift_selector.selectors.llm_client import MockLLMClient, OpenAICompatibleClient
 from llm_drift_selector.selectors.llm_selector import LLMSelector
+from llm_drift_selector.selectors.prompts import get_prompt_fingerprint
 from llm_drift_selector.streams.aqt import DEFAULT_AQT_PATH, build_aqt_stream
 from llm_drift_selector.streams.seeds import DEV_SEEDS, TEST_SEEDS
 from llm_drift_selector.streams.stagger import DEFAULT_STAGGER_SEQUENCE, build_stagger_stream
@@ -119,6 +120,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--eval-horizon", type=int, default=200, help="Post-decision evaluation horizon.")
     parser.add_argument("--history-size", type=int, default=32, help="Historical sample size per block.")
     parser.add_argument(
+        "--float-decimals",
+        type=int,
+        choices=[2, 3],
+        default=3,
+        help="Decimal places for floats formatted in prompts (2 saves ~15-20%% tokens on AQT w=128).",
+    )
+    parser.add_argument(
         "--llm-backend",
         choices=["mock", "openai", "none"],
         default="mock",
@@ -129,7 +137,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--api-key-env", type=str, default="OPENAI_API_KEY", help="Env var holding API key.")
     parser.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature.")
     parser.add_argument("--max-tokens", type=int, default=1024, help="Max completion tokens per turn.")
+    parser.add_argument("--llm-timeout", type=float, default=60.0, help="Request timeout (seconds) per LLM turn.")
+    parser.add_argument("--llm-retries", type=int, default=3, help="Max retries for transient LLM errors.")
     parser.add_argument("--max-python-execs", type=int, default=4, help="Maximum Python executions per decision.")
+    parser.add_argument("--python-timeout", type=float, default=5.0, help="Timeout (seconds) per sandbox Python execution.")
+    parser.add_argument(
+        "--resume-dir",
+        type=str,
+        default=None,
+        help="Existing run directory to resume incrementally from its decisions.jsonl checkpoint.",
+    )
+    parser.add_argument("--inference-engine", type=str, default=None, help="Local inference engine metadata (e.g. vllm, ollama).")
+    parser.add_argument("--quantization", type=str, default=None, help="Quantization metadata (e.g. Q4_K_M, bf16).")
+    parser.add_argument("--num-ctx", type=int, default=None, help="Configured local context window metadata.")
+    parser.add_argument("--hardware", type=str, default=None, help="Local hardware metadata (e.g. 1xRTX4090).")
     parser.add_argument("--output-dir", type=str, default="runs", help="Directory for logs and summaries.")
     return parser
 
@@ -147,13 +168,22 @@ def _build_selectors(
 
     if args.llm_backend == "mock":
         mock_client = MockLLMClient(reuse_error_threshold=err_threshold)
-        selectors.append(LLMSelector(client=mock_client, name="mock_llm_direct", allow_python=False))
+        selectors.append(
+            LLMSelector(
+                client=mock_client,
+                name="mock_llm_direct",
+                allow_python=False,
+                float_decimals=args.float_decimals,
+            )
+        )
         selectors.append(
             LLMSelector(
                 client=mock_client,
                 name="mock_llm_python",
                 allow_python=True,
                 max_python_execs=args.max_python_execs,
+                python_timeout_sec=args.python_timeout,
+                float_decimals=args.float_decimals,
             )
         )
     elif args.llm_backend == "openai":
@@ -164,15 +194,26 @@ def _build_selectors(
             api_key=api_key,
             temperature=args.temperature,
             max_tokens=args.max_tokens,
+            timeout_sec=args.llm_timeout,
+            max_retries=args.llm_retries,
         )
         safe_model = args.model.replace("/", "_")
-        selectors.append(LLMSelector(client=client, name=f"{safe_model}_direct", allow_python=False))
+        selectors.append(
+            LLMSelector(
+                client=client,
+                name=f"{safe_model}_direct",
+                allow_python=False,
+                float_decimals=args.float_decimals,
+            )
+        )
         selectors.append(
             LLMSelector(
                 client=client,
                 name=f"{safe_model}_python",
                 allow_python=True,
                 max_python_execs=args.max_python_execs,
+                python_timeout_sec=args.python_timeout,
+                float_decimals=args.float_decimals,
             )
         )
     return selectors
@@ -245,11 +286,30 @@ def main(argv: list[str] | None = None) -> int:
         else load_calibrated_thresholds(args.thresholds_file)
     )
 
+    if args.resume_dir and (len(datasets) > 1 or len(windows) > 1):
+        raise ValueError("--resume-dir targets one run directory; specify a single --dataset and --window-size.")
+
     parsed_seq = (
         [item.strip() for item in args.sequence.split(",") if item.strip()]
         if args.sequence
         else None
     )
+
+    prompt_hashes = {
+        "direct": get_prompt_fingerprint(allow_python=False, max_python_execs=args.max_python_execs),
+        "python_optional": get_prompt_fingerprint(allow_python=True, max_python_execs=args.max_python_execs),
+    }
+
+    local_inference = {
+        k: v
+        for k, v in {
+            "engine": args.inference_engine,
+            "quantization": args.quantization,
+            "num_ctx": args.num_ctx,
+            "hardware": args.hardware,
+        }.items()
+        if v is not None
+    }
 
     for ds in datasets:
         if ds == "stagger":
@@ -284,6 +344,12 @@ def main(argv: list[str] | None = None) -> int:
             dist_tau = float(ds_thresholds.get("statistical_distance", 0.25))
             selectors = _build_selectors(args, err_threshold=err_tau, dist_threshold=dist_tau)
 
+            out_path = (
+                Path(args.resume_dir)
+                if args.resume_dir
+                else Path(args.output_dir) / f"{ds}_{split_name}_w{win_size}_{args.llm_backend}_{run_id}"
+            )
+
             result = run_experiment1_multi_seed(
                 dataset_name=ds_label,
                 split_name=split_name,
@@ -293,9 +359,12 @@ def main(argv: list[str] | None = None) -> int:
                 window_size=win_size,
                 eval_horizon=args.eval_horizon,
                 history_sample_size=args.history_size,
+                checkpoint_dir=out_path,
             )
 
-            out_path = Path(args.output_dir) / f"{ds}_{split_name}_w{win_size}_{args.llm_backend}_{run_id}"
+            reported_versions = sorted(
+                {r.model_version for r in result.decision_logs if r.model_version}
+            )
             save_multi_seed_artifacts(
                 output_dir=out_path,
                 config={
@@ -306,10 +375,19 @@ def main(argv: list[str] | None = None) -> int:
                     "window_size": win_size,
                     "eval_horizon": args.eval_horizon,
                     "history_size": args.history_size,
+                    "float_decimals": args.float_decimals,
                     "thresholds": {"best_recent_error": err_tau, "statistical_distance": dist_tau},
+                    "prompt_hashes": prompt_hashes,
                     "llm_backend": args.llm_backend,
                     "model": args.model,
+                    "reported_model_versions": reported_versions,
                     "base_url": args.base_url,
+                    "temperature": args.temperature,
+                    "max_tokens": args.max_tokens,
+                    "llm_timeout_sec": args.llm_timeout,
+                    "max_python_execs": args.max_python_execs,
+                    "python_timeout_sec": args.python_timeout,
+                    "local_inference": local_inference or None,
                 },
                 result=result,
             )

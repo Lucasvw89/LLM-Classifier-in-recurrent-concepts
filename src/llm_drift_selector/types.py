@@ -109,3 +109,4 @@ class SelectionDecision:
     python_traces: list[PythonExecutionTrace] = field(default_factory=list)
     fallback_used: bool = False
     error: str | None = None
+    model_version: str = ""
