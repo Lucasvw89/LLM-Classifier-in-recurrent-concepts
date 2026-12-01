@@ -32,6 +32,7 @@ class GeneratedStream:
     records: list[EvaluatorExample]
     feature_names: list[str]
     class_values: list[Any]
+    categorical_features: tuple[str, ...] = ()
 
 
 def build_stagger_stream(
@@ -91,4 +92,5 @@ def build_stagger_stream(
         records=records,
         feature_names=["size", "color", "shape"],
         class_values=[False, True],
+        categorical_features=("size", "color", "shape"),
     )

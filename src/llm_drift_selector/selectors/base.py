@@ -29,6 +29,7 @@ def build_selection_request(
     feature_names: list[str],
     class_values: list[Any],
     shuffle_seed: int,
+    categorical_features: tuple[str, ...] = (),
 ) -> tuple[SelectionRequest, dict[str, ClassifierSnapshot]]:
     """Create a context-blind SelectionRequest with randomized neutral candidate IDs.
 
@@ -66,5 +67,6 @@ def build_selection_request(
         candidates=candidates,
         feature_names=list(feature_names),
         class_values=list(class_values),
+        categorical_features=tuple(categorical_features),
     )
     return request, neutral_map

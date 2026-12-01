@@ -131,6 +131,7 @@ def run_experiment1(
                 feature_names=stream.feature_names,
                 class_values=stream.class_values,
                 shuffle_seed=shuffle_seed,
+                categorical_features=stream.categorical_features,
             )
 
             for selector in selectors:

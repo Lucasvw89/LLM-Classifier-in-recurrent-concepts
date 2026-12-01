@@ -1,0 +1,136 @@
+{
+  "timestamp_utc": "2026-12-01T02:58:43.450196+00:00",
+  "dev_seeds": [
+    101,
+    102,
+    103
+  ],
+  "thresholds": {
+    "STAGGER": {
+      "32": {
+        "best_recent_error": 0.109375,
+        "statistical_distance": 0.311853
+      },
+      "128": {
+        "best_recent_error": 0.115234,
+        "statistical_distance": 0.263978
+      }
+    },
+    "AQT": {
+      "32": {
+        "best_recent_error": 0.40635,
+        "statistical_distance": 0.460014
+      },
+      "128": {
+        "best_recent_error": 0.253906,
+        "statistical_distance": 0.33087
+      }
+    }
+  },
+  "reports": [
+    {
+      "dataset": "STAGGER",
+      "window_size": 32,
+      "selector_key": "best_recent_error",
+      "threshold": 0.109375,
+      "f1_score": 1.0,
+      "recovery_rate": 1.0,
+      "false_reuse_rate": 0.0,
+      "mean_errors_next_200": 15.8,
+      "num_episodes": 15,
+      "num_recurrences": 9,
+      "num_first_occurrences": 6
+    },
+    {
+      "dataset": "STAGGER",
+      "window_size": 32,
+      "selector_key": "statistical_distance",
+      "threshold": 0.311853,
+      "f1_score": 1.0,
+      "recovery_rate": 1.0,
+      "false_reuse_rate": 0.0,
+      "mean_errors_next_200": 15.8,
+      "num_episodes": 15,
+      "num_recurrences": 9,
+      "num_first_occurrences": 6
+    },
+    {
+      "dataset": "STAGGER",
+      "window_size": 128,
+      "selector_key": "best_recent_error",
+      "threshold": 0.115234,
+      "f1_score": 1.0,
+      "recovery_rate": 1.0,
+      "false_reuse_rate": 0.0,
+      "mean_errors_next_200": 9.466666666666667,
+      "num_episodes": 15,
+      "num_recurrences": 9,
+      "num_first_occurrences": 6
+    },
+    {
+      "dataset": "STAGGER",
+      "window_size": 128,
+      "selector_key": "statistical_distance",
+      "threshold": 0.263978,
+      "f1_score": 1.0,
+      "recovery_rate": 1.0,
+      "false_reuse_rate": 0.0,
+      "mean_errors_next_200": 9.466666666666667,
+      "num_episodes": 15,
+      "num_recurrences": 9,
+      "num_first_occurrences": 6
+    },
+    {
+      "dataset": "AQT",
+      "window_size": 32,
+      "selector_key": "best_recent_error",
+      "threshold": 0.40635,
+      "f1_score": 0.3137254901960784,
+      "recovery_rate": 0.4444444444444444,
+      "false_reuse_rate": 1.0,
+      "mean_errors_next_200": 48.21212121212121,
+      "num_episodes": 33,
+      "num_recurrences": 18,
+      "num_first_occurrences": 15
+    },
+    {
+      "dataset": "AQT",
+      "window_size": 32,
+      "selector_key": "statistical_distance",
+      "threshold": 0.460014,
+      "f1_score": 0.5106382978723404,
+      "recovery_rate": 0.6666666666666666,
+      "false_reuse_rate": 0.7333333333333333,
+      "mean_errors_next_200": 46.60606060606061,
+      "num_episodes": 33,
+      "num_recurrences": 18,
+      "num_first_occurrences": 15
+    },
+    {
+      "dataset": "AQT",
+      "window_size": 128,
+      "selector_key": "best_recent_error",
+      "threshold": 0.253906,
+      "f1_score": 0.4390243902439025,
+      "recovery_rate": 0.5,
+      "false_reuse_rate": 0.7333333333333333,
+      "mean_errors_next_200": 44.36363636363637,
+      "num_episodes": 33,
+      "num_recurrences": 18,
+      "num_first_occurrences": 15
+    },
+    {
+      "dataset": "AQT",
+      "window_size": 128,
+      "selector_key": "statistical_distance",
+      "threshold": 0.33087,
+      "f1_score": 0.7272727272727274,
+      "recovery_rate": 0.8888888888888888,
+      "false_reuse_rate": 0.5333333333333333,
+      "mean_errors_next_200": 45.333333333333336,
+      "num_episodes": 33,
+      "num_recurrences": 18,
+      "num_first_occurrences": 15
+    }
+  ]
+}

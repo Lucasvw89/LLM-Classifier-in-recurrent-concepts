@@ -5,6 +5,13 @@ import os
 from datetime import datetime
 from pathlib import Path
 
+from llm_drift_selector.eval.calibrate import (
+    DEFAULT_THRESHOLDS_PATH,
+    ThresholdCalibrationReport,
+    calibrate_dev_thresholds,
+    load_calibrated_thresholds,
+    save_calibrated_thresholds,
+)
 from llm_drift_selector.eval.multi_seed import run_experiment1_multi_seed
 from llm_drift_selector.logging_utils import format_multi_seed_table, save_multi_seed_artifacts
 from llm_drift_selector.selectors.base import Selector
@@ -24,6 +31,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="llm-drift",
         description="Runner for LLM-based classifier selection in recurring concept drift streams.",
+    )
+    parser.add_argument(
+        "--calibrate",
+        action="store_true",
+        help="Calibrate baseline novelty thresholds on DEV_SEEDS and save them.",
+    )
+    parser.add_argument(
+        "--thresholds-file",
+        type=str,
+        default=str(DEFAULT_THRESHOLDS_PATH),
+        help="Path to calibrated thresholds JSON file.",
+    )
+    parser.add_argument(
+        "--no-calibrated-thresholds",
+        action="store_true",
+        help="Ignore calibrated thresholds file and use default 0.25 thresholds.",
     )
     parser.add_argument(
         "--dataset",
@@ -87,7 +110,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Include 'wbf' (26 features) instead of the 25 harmonic features (eh_1..eh_25).",
     )
-    parser.add_argument("--window-size", type=int, choices=[32, 128], default=32, help="Post-drift labeled window size.")
+    parser.add_argument(
+        "--window-size",
+        choices=["32", "128", "both"],
+        default="32",
+        help="Post-drift labeled window size (32, 128, or both).",
+    )
     parser.add_argument("--eval-horizon", type=int, default=200, help="Post-decision evaluation horizon.")
     parser.add_argument("--history-size", type=int, default=32, help="Historical sample size per block.")
     parser.add_argument(
@@ -106,15 +134,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _build_selectors(args: argparse.Namespace) -> list[Selector]:
+def _build_selectors(
+    args: argparse.Namespace,
+    err_threshold: float,
+    dist_threshold: float,
+) -> list[Selector]:
     selectors: list[Selector] = [
         AlwaysNewSelector(),
-        BestRecentErrorSelector(novelty_threshold=0.25),
-        StatisticalDistanceSelector(novelty_threshold=0.25),
+        BestRecentErrorSelector(novelty_threshold=err_threshold),
+        StatisticalDistanceSelector(novelty_threshold=dist_threshold),
     ]
 
     if args.llm_backend == "mock":
-        mock_client = MockLLMClient(reuse_error_threshold=0.25)
+        mock_client = MockLLMClient(reuse_error_threshold=err_threshold)
         selectors.append(LLMSelector(client=mock_client, name="mock_llm_direct", allow_python=False))
         selectors.append(
             LLMSelector(
@@ -156,12 +188,62 @@ def _resolve_seeds(args: argparse.Namespace) -> tuple[str, list[int]]:
     return "single", [args.seed]
 
 
+def _resolve_windows(raw: str) -> list[int]:
+    return [32, 128] if raw == "both" else [int(raw)]
+
+
+def _format_calibration_table(reports: list[ThresholdCalibrationReport]) -> str:
+    header = (
+        f"{'Dataset':<8} {'Win':>4} {'Baseline':<22} {'Threshold':>10} "
+        f"{'F1':>6} {'Recov':>7} {'FalseReuse':>11} {'Err@200':>8}"
+    )
+    sep = "-" * len(header)
+    lines = [header, sep]
+    for r in reports:
+        lines.append(
+            f"{r.dataset:<8} {r.window_size:>4} {r.selector_key:<22} {r.threshold:>10.4f} "
+            f"{r.f1_score:>6.3f} {r.recovery_rate:>7.1%} {r.false_reuse_rate:>11.1%} {r.mean_errors_next_200:>8.2f}"
+        )
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    split_name, seeds = _resolve_seeds(args)
     datasets = ["stagger", "aqt"] if args.dataset == "both" else [args.dataset]
-    selectors = _build_selectors(args)
+    windows = _resolve_windows(args.window_size)
+
+    if args.calibrate:
+        dev_seeds = list(args.seeds) if args.seeds else list(DEV_SEEDS)
+        stagger_bs = args.block_size or 5000
+        thresholds_map, reports = calibrate_dev_thresholds(
+            datasets=[ds.upper() for ds in datasets],
+            window_sizes=windows,
+            dev_seeds=dev_seeds,
+            stagger_block_size=stagger_bs,
+            aqt_path=args.aqt_path,
+            aqt_repeats=args.aqt_repeats,
+            aqt_ref_block_size=args.aqt_ref_block_size,
+            aqt_include_wbf=args.aqt_include_wbf,
+            eval_horizon=args.eval_horizon,
+            history_sample_size=args.history_size,
+        )
+        out_file = save_calibrated_thresholds(
+            Path(args.thresholds_file),
+            thresholds_map=thresholds_map,
+            reports=reports,
+            dev_seeds=dev_seeds,
+        )
+        print(f"Calibrated thresholds saved to: {out_file} (dev_seeds={dev_seeds})")
+        print(_format_calibration_table(reports))
+        return 0
+
+    split_name, seeds = _resolve_seeds(args)
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+    calibrated = (
+        {}
+        if args.no_calibrated_thresholds
+        else load_calibrated_thresholds(args.thresholds_file)
+    )
 
     parsed_seq = (
         [item.strip() for item in args.sequence.split(",") if item.strip()]
@@ -196,37 +278,47 @@ def main(argv: list[str] | None = None) -> int:
             )
             ds_label = "AQT"
 
-        result = run_experiment1_multi_seed(
-            dataset_name=ds_label,
-            split_name=split_name,
-            seeds=seeds,
-            stream_builder=builder,
-            selectors=selectors,
-            window_size=args.window_size,
-            eval_horizon=args.eval_horizon,
-            history_sample_size=args.history_size,
-        )
+        for win_size in windows:
+            ds_thresholds = calibrated.get(ds_label, {}).get(str(win_size), {})
+            err_tau = float(ds_thresholds.get("best_recent_error", 0.25))
+            dist_tau = float(ds_thresholds.get("statistical_distance", 0.25))
+            selectors = _build_selectors(args, err_threshold=err_tau, dist_threshold=dist_tau)
 
-        out_path = Path(args.output_dir) / f"{ds}_{split_name}_{args.llm_backend}_{run_id}"
-        save_multi_seed_artifacts(
-            output_dir=out_path,
-            config={
-                "dataset": ds_label,
-                "split": split_name,
-                "seeds": seeds,
-                "sequence": parsed_seq,
-                "window_size": args.window_size,
-                "eval_horizon": args.eval_horizon,
-                "history_size": args.history_size,
-                "llm_backend": args.llm_backend,
-                "model": args.model,
-                "base_url": args.base_url,
-            },
-            result=result,
-        )
+            result = run_experiment1_multi_seed(
+                dataset_name=ds_label,
+                split_name=split_name,
+                seeds=seeds,
+                stream_builder=builder,
+                selectors=selectors,
+                window_size=win_size,
+                eval_horizon=args.eval_horizon,
+                history_sample_size=args.history_size,
+            )
 
-        print(f"\n[{ds_label} | split={split_name} | seeds={seeds}] Saved to: {out_path}")
-        print(format_multi_seed_table(result.aggregated))
+            out_path = Path(args.output_dir) / f"{ds}_{split_name}_w{win_size}_{args.llm_backend}_{run_id}"
+            save_multi_seed_artifacts(
+                output_dir=out_path,
+                config={
+                    "dataset": ds_label,
+                    "split": split_name,
+                    "seeds": seeds,
+                    "sequence": parsed_seq,
+                    "window_size": win_size,
+                    "eval_horizon": args.eval_horizon,
+                    "history_size": args.history_size,
+                    "thresholds": {"best_recent_error": err_tau, "statistical_distance": dist_tau},
+                    "llm_backend": args.llm_backend,
+                    "model": args.model,
+                    "base_url": args.base_url,
+                },
+                result=result,
+            )
+
+            print(
+                f"\n[{ds_label} | split={split_name} | w={win_size} | seeds={seeds} | "
+                f"tau_err={err_tau:.4f}, tau_dist={dist_tau:.4f}] Saved to: {out_path}"
+            )
+            print(format_multi_seed_table(result.aggregated))
 
     return 0
 

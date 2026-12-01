@@ -79,6 +79,7 @@ class SelectionRequest:
     candidates: list[CandidateView]
     feature_names: list[str]
     class_values: list[Any]
+    categorical_features: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
