@@ -1,0 +1,171 @@
+from __future__ import annotations
+
+import json
+import re
+import time
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+
+@dataclass(frozen=True)
+class LLMResponse:
+    """Normalized response returned by an LLM backend."""
+
+    text: str
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    latency_ms: float = 0.0
+
+
+class LLMClient(Protocol):
+    """Protocol for chat-based LLM backends (mock, local OpenAI-compatible, or remote API)."""
+
+    def chat(self, messages: list[dict[str, str]]) -> LLMResponse:
+        ...
+
+
+class OpenAICompatibleClient:
+    """Client for OpenAI APIs and local OpenAI-compatible servers (vLLM, SGLang, Ollama)."""
+
+    def __init__(
+        self,
+        model: str,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        temperature: float = 0.0,
+        max_tokens: int = 1024,
+        timeout_sec: float = 60.0,
+    ) -> None:
+        from openai import OpenAI
+
+        self.model = model
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self._client = OpenAI(
+            base_url=base_url,
+            api_key=api_key,
+            timeout=timeout_sec,
+        )
+
+    def chat(self, messages: list[dict[str, str]]) -> LLMResponse:
+        start = time.perf_counter()
+        resp = self._client.chat.completions.create(
+            model=self.model,
+            messages=messages,  # type: ignore[arg-type]
+            temperature=self.temperature,
+            max_tokens=self.max_tokens,
+        )
+        latency_ms = (time.perf_counter() - start) * 1000.0
+        text = resp.choices[0].message.content or ""
+        usage = resp.usage
+        return LLMResponse(
+            text=text,
+            prompt_tokens=int(usage.prompt_tokens) if usage else 0,
+            completion_tokens=int(usage.completion_tokens) if usage else 0,
+            latency_ms=latency_ms,
+        )
+
+
+_PREDS_SECTION_RE = re.compile(
+    r"### Candidate Predictions on Current Window\n(.*?)(?:\n\n### |\Z)",
+    re.DOTALL,
+)
+
+
+def _compute_errors_from_prompt(user_prompt: str) -> dict[str, float]:
+    match = _PREDS_SECTION_RE.search(user_prompt)
+    if not match:
+        return {}
+    lines = [ln.strip() for ln in match.group(1).strip().splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return {}
+    header = lines[0].split(",")
+    cand_ids = header[2:]
+    errors = {cid: 0 for cid in cand_ids}
+    total = len(lines) - 1
+    for line in lines[1:]:
+        parts = line.split(",")
+        label = parts[1]
+        for cid, pred in zip(cand_ids, parts[2:]):
+            if pred != label:
+                errors[cid] += 1
+    return {cid: cnt / total for cid, cnt in errors.items()}
+
+
+class MockLLMClient:
+    """Deterministic offline LLM mock for smoke testing both Direct and Python-optional loops."""
+
+    def __init__(self, reuse_error_threshold: float = 0.25) -> None:
+        self.reuse_error_threshold = reuse_error_threshold
+
+    def chat(self, messages: list[dict[str, str]]) -> LLMResponse:
+        system_prompt = messages[0]["content"]
+        user_prompt = messages[1]["content"]
+        allow_python = '"action": "PYTHON"' in system_prompt
+        python_disabled_for_final = any(
+            "Do NOT emit PYTHON" in m["content"] for m in messages[2:]
+        )
+        has_python_result = any(
+            m["role"] == "user" and m["content"].startswith("Python execution #")
+            for m in messages[2:]
+        )
+
+        # Turn 1 in python_optional mode: emit real Python diagnostic code.
+        if allow_python and not has_python_result and not python_disabled_for_final:
+            code = (
+                "import json\n"
+                "cands = [c for c in preds_df.columns if c != 'label']\n"
+                "err_rates = {c: float((preds_df[c] != preds_df['label']).mean()) for c in cands}\n"
+                "ranked = sorted(err_rates.items(), key=lambda kv: kv[1])\n"
+                "disagreements = 0\n"
+                "if len(ranked) >= 2:\n"
+                "    c1, c2 = ranked[0][0], ranked[1][0]\n"
+                "    disagreements = int((preds_df[c1] != preds_df[c2]).sum())\n"
+                "print(json.dumps({'error_rates': err_rates, 'top2_disagreements': disagreements}))\n"
+            )
+            payload: dict[str, Any] = {
+                "action": "PYTHON",
+                "code": code,
+                "reason": "Inspect candidate error rates and top-2 disagreement counts.",
+            }
+            return LLMResponse(
+                text=json.dumps(payload),
+                prompt_tokens=max(1, len(user_prompt) // 4),
+                completion_tokens=80,
+                latency_ms=2.0,
+            )
+
+        # If Python ran, read the JSON printed by our script from the latest tool message.
+        err_rates: dict[str, float] = {}
+        if has_python_result:
+            last_msg = messages[-1]["content"]
+            for line in reversed(last_msg.splitlines()):
+                line = line.strip()
+                if line.startswith("{") and "error_rates" in line:
+                    err_rates = json.loads(line)["error_rates"]
+                    break
+        if not err_rates:
+            err_rates = _compute_errors_from_prompt(user_prompt)
+
+        if err_rates:
+            best_cid, best_err = min(err_rates.items(), key=lambda kv: kv[1])
+            if best_err <= self.reuse_error_threshold:
+                decision = {
+                    "action": "REUSE",
+                    "candidate_id": best_cid,
+                    "reason": f"MockLLM selected lowest window error ({best_err:.3f}).",
+                }
+            else:
+                decision = {
+                    "action": "NEW",
+                    "reason": f"MockLLM detected high error ({best_err:.3f} > {self.reuse_error_threshold:.3f}).",
+                }
+        else:
+            decision = {"action": "NEW", "reason": "No candidates available."}
+
+        return LLMResponse(
+            text=json.dumps(decision),
+            prompt_tokens=max(1, len(user_prompt) // 4),
+            completion_tokens=35,
+            latency_ms=1.5,
+        )

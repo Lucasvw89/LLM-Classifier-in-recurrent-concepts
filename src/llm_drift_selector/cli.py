@@ -1,0 +1,235 @@
+from __future__ import annotations
+
+import argparse
+import os
+from datetime import datetime
+from pathlib import Path
+
+from llm_drift_selector.eval.multi_seed import run_experiment1_multi_seed
+from llm_drift_selector.logging_utils import format_multi_seed_table, save_multi_seed_artifacts
+from llm_drift_selector.selectors.base import Selector
+from llm_drift_selector.selectors.baselines import (
+    AlwaysNewSelector,
+    BestRecentErrorSelector,
+    StatisticalDistanceSelector,
+)
+from llm_drift_selector.selectors.llm_client import MockLLMClient, OpenAICompatibleClient
+from llm_drift_selector.selectors.llm_selector import LLMSelector
+from llm_drift_selector.streams.aqt import DEFAULT_AQT_PATH, build_aqt_stream
+from llm_drift_selector.streams.seeds import DEV_SEEDS, TEST_SEEDS
+from llm_drift_selector.streams.stagger import DEFAULT_STAGGER_SEQUENCE, build_stagger_stream
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="llm-drift",
+        description="Runner for LLM-based classifier selection in recurring concept drift streams.",
+    )
+    parser.add_argument(
+        "--dataset",
+        choices=["stagger", "aqt", "both"],
+        default="stagger",
+        help="Dataset stream to evaluate.",
+    )
+    parser.add_argument(
+        "--split",
+        choices=["single", "dev", "test"],
+        default="single",
+        help="Seed split: single (--seed), dev (3 dev seeds), or test (5 test seeds).",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Seed used when --split single.")
+    parser.add_argument(
+        "--seeds",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Optional explicit list of seeds (overrides --split).",
+    )
+    parser.add_argument(
+        "--sequence",
+        type=str,
+        default=None,
+        help="Optional fixed context sequence (e.g. A,B,A,C,B or T1,T2,T1). "
+        "When omitted, context order varies per seed.",
+    )
+    parser.add_argument(
+        "--block-size",
+        type=int,
+        default=None,
+        help="STAGGER block size (defaults to 1000 for single, 5000 for dev/test).",
+    )
+    parser.add_argument(
+        "--stagger-repeats",
+        type=int,
+        default=2,
+        help="Occurrences per rule in auto-generated STAGGER sequences.",
+    )
+    parser.add_argument(
+        "--aqt-path",
+        type=str,
+        default=str(DEFAULT_AQT_PATH),
+        help="Path to AedesQuinx.csv.",
+    )
+    parser.add_argument(
+        "--aqt-ref-block-size",
+        type=int,
+        default=4000,
+        help="Reference block size for AQT (adjusted to available rows per range).",
+    )
+    parser.add_argument(
+        "--aqt-repeats",
+        type=int,
+        default=2,
+        help="Occurrences per temperature range in AQT (2 => 2000 distinct rows/block).",
+    )
+    parser.add_argument(
+        "--aqt-include-wbf",
+        action="store_true",
+        help="Include 'wbf' (26 features) instead of the 25 harmonic features (eh_1..eh_25).",
+    )
+    parser.add_argument("--window-size", type=int, choices=[32, 128], default=32, help="Post-drift labeled window size.")
+    parser.add_argument("--eval-horizon", type=int, default=200, help="Post-decision evaluation horizon.")
+    parser.add_argument("--history-size", type=int, default=32, help="Historical sample size per block.")
+    parser.add_argument(
+        "--llm-backend",
+        choices=["mock", "openai", "none"],
+        default="mock",
+        help="LLM backend to run alongside baselines.",
+    )
+    parser.add_argument("--model", type=str, default="mock-llm", help="Model name for OpenAI-compatible backend.")
+    parser.add_argument("--base-url", type=str, default=None, help="Optional OpenAI-compatible base URL.")
+    parser.add_argument("--api-key-env", type=str, default="OPENAI_API_KEY", help="Env var holding API key.")
+    parser.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature.")
+    parser.add_argument("--max-tokens", type=int, default=1024, help="Max completion tokens per turn.")
+    parser.add_argument("--max-python-execs", type=int, default=4, help="Maximum Python executions per decision.")
+    parser.add_argument("--output-dir", type=str, default="runs", help="Directory for logs and summaries.")
+    return parser
+
+
+def _build_selectors(args: argparse.Namespace) -> list[Selector]:
+    selectors: list[Selector] = [
+        AlwaysNewSelector(),
+        BestRecentErrorSelector(novelty_threshold=0.25),
+        StatisticalDistanceSelector(novelty_threshold=0.25),
+    ]
+
+    if args.llm_backend == "mock":
+        mock_client = MockLLMClient(reuse_error_threshold=0.25)
+        selectors.append(LLMSelector(client=mock_client, name="mock_llm_direct", allow_python=False))
+        selectors.append(
+            LLMSelector(
+                client=mock_client,
+                name="mock_llm_python",
+                allow_python=True,
+                max_python_execs=args.max_python_execs,
+            )
+        )
+    elif args.llm_backend == "openai":
+        api_key = os.environ.get(args.api_key_env) or "local-no-key"
+        client = OpenAICompatibleClient(
+            model=args.model,
+            base_url=args.base_url,
+            api_key=api_key,
+            temperature=args.temperature,
+            max_tokens=args.max_tokens,
+        )
+        safe_model = args.model.replace("/", "_")
+        selectors.append(LLMSelector(client=client, name=f"{safe_model}_direct", allow_python=False))
+        selectors.append(
+            LLMSelector(
+                client=client,
+                name=f"{safe_model}_python",
+                allow_python=True,
+                max_python_execs=args.max_python_execs,
+            )
+        )
+    return selectors
+
+
+def _resolve_seeds(args: argparse.Namespace) -> tuple[str, list[int]]:
+    if args.seeds:
+        return "custom", list(args.seeds)
+    if args.split == "dev":
+        return "dev", list(DEV_SEEDS)
+    if args.split == "test":
+        return "test", list(TEST_SEEDS)
+    return "single", [args.seed]
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    split_name, seeds = _resolve_seeds(args)
+    datasets = ["stagger", "aqt"] if args.dataset == "both" else [args.dataset]
+    selectors = _build_selectors(args)
+    run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    parsed_seq = (
+        [item.strip() for item in args.sequence.split(",") if item.strip()]
+        if args.sequence
+        else None
+    )
+
+    for ds in datasets:
+        if ds == "stagger":
+            stagger_block_size = args.block_size or (5000 if split_name in ("dev", "test") else 1000)
+            stagger_seq = (
+                [s.upper() for s in parsed_seq]
+                if parsed_seq is not None
+                else (list(DEFAULT_STAGGER_SEQUENCE) if split_name == "single" else None)
+            )
+            builder = lambda seed, _seq=stagger_seq, _bs=stagger_block_size: build_stagger_stream(
+                sequence=_seq,
+                block_size=_bs,
+                seed=seed,
+                repeats_per_context=args.stagger_repeats,
+            )
+            ds_label = "STAGGER"
+        else:
+            aqt_seq = [s.upper() for s in parsed_seq] if parsed_seq is not None else None
+            builder = lambda seed, _seq=aqt_seq: build_aqt_stream(
+                seed=seed,
+                csv_path=args.aqt_path,
+                sequence=_seq,
+                repeats_per_context=args.aqt_repeats,
+                reference_block_size=args.aqt_ref_block_size,
+                include_wbf=args.aqt_include_wbf,
+            )
+            ds_label = "AQT"
+
+        result = run_experiment1_multi_seed(
+            dataset_name=ds_label,
+            split_name=split_name,
+            seeds=seeds,
+            stream_builder=builder,
+            selectors=selectors,
+            window_size=args.window_size,
+            eval_horizon=args.eval_horizon,
+            history_sample_size=args.history_size,
+        )
+
+        out_path = Path(args.output_dir) / f"{ds}_{split_name}_{args.llm_backend}_{run_id}"
+        save_multi_seed_artifacts(
+            output_dir=out_path,
+            config={
+                "dataset": ds_label,
+                "split": split_name,
+                "seeds": seeds,
+                "sequence": parsed_seq,
+                "window_size": args.window_size,
+                "eval_horizon": args.eval_horizon,
+                "history_size": args.history_size,
+                "llm_backend": args.llm_backend,
+                "model": args.model,
+                "base_url": args.base_url,
+            },
+            result=result,
+        )
+
+        print(f"\n[{ds_label} | split={split_name} | seeds={seeds}] Saved to: {out_path}")
+        print(format_multi_seed_table(result.aggregated))
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

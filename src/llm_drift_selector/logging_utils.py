@@ -1,0 +1,109 @@
+from __future__ import annotations
+
+import csv
+import json
+from dataclasses import asdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from llm_drift_selector.eval.experiment1 import DecisionLogRecord, SelectorSummary
+from llm_drift_selector.eval.multi_seed import MultiSeedResult, MultiSeedSummary
+
+
+def _write_csv(path: Path, items: list[Any]) -> None:
+    if not items:
+        return
+    fieldnames = list(asdict(items[0]).keys())
+    with path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for item in items:
+            writer.writerow(asdict(item))
+
+
+def save_run_artifacts(
+    output_dir: Path,
+    config: dict[str, Any],
+    decision_logs: list[DecisionLogRecord],
+    summaries: list[SelectorSummary],
+) -> Path:
+    """Persist run configuration, per-decision JSONL audit logs, and CSV summary."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    meta = {"timestamp_utc": datetime.now(timezone.utc).isoformat(), **config}
+    (output_dir / "config.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    with (output_dir / "decisions.jsonl").open("w", encoding="utf-8") as f:
+        for rec in decision_logs:
+            f.write(json.dumps(asdict(rec)) + "\n")
+
+    _write_csv(output_dir / "summary.csv", summaries)
+    (output_dir / "summary.json").write_text(
+        json.dumps([asdict(s) for s in summaries], indent=2),
+        encoding="utf-8",
+    )
+    return output_dir
+
+
+def save_multi_seed_artifacts(
+    output_dir: Path,
+    config: dict[str, Any],
+    result: MultiSeedResult,
+) -> Path:
+    """Persist multi-seed decision logs, per-seed summaries, and aggregated stats."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    meta = {"timestamp_utc": datetime.now(timezone.utc).isoformat(), **config}
+    (output_dir / "config.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    with (output_dir / "decisions.jsonl").open("w", encoding="utf-8") as f:
+        for rec in result.decision_logs:
+            f.write(json.dumps(asdict(rec)) + "\n")
+
+    _write_csv(output_dir / "per_seed_summary.csv", result.per_seed_rows)
+    _write_csv(output_dir / "aggregated_summary.csv", result.aggregated)
+    (output_dir / "aggregated_summary.json").write_text(
+        json.dumps([asdict(a) for a in result.aggregated], indent=2),
+        encoding="utf-8",
+    )
+    return output_dir
+
+
+def format_summary_table(summaries: list[SelectorSummary]) -> str:
+    """Render a compact terminal summary table for a single run."""
+    header = (
+        f"{'Selector':<32} {'Recov':>12} {'FalseReuse':>10} "
+        f"{'Err@200':>9} {'PyRate':>7} {'Lat(ms)':>9} {'Tokens':>9}"
+    )
+    sep = "-" * len(header)
+    lines = [header, sep]
+    for s in summaries:
+        recov_str = f"{s.recurrence_recoveries}/{s.num_recurrences} ({s.recurrence_recovery_rate:.0%})"
+        false_str = f"{s.first_occurrence_reuses}/{s.num_first_occurrences}"
+        tokens = s.total_prompt_tokens + s.total_completion_tokens
+        lines.append(
+            f"{s.selector_name:<32} {recov_str:>12} {false_str:>10} "
+            f"{s.mean_errors_next_200:>9.2f} {s.python_usage_rate:>7.0%} "
+            f"{s.mean_latency_ms:>9.1f} {tokens:>9}"
+        )
+    return "\n".join(lines)
+
+
+def format_multi_seed_table(aggregated: list[MultiSeedSummary]) -> str:
+    """Render a compact terminal summary table across multiple seeds."""
+    header = (
+        f"{'Selector':<32} {'Recov (mean±std)':>18} {'FalseReuse':>11} "
+        f"{'Err@200 (mean±std)':>19} {'PyRate':>7} {'Lat(ms)':>9}"
+    )
+    sep = "-" * len(header)
+    lines = [header, sep]
+    for a in aggregated:
+        recov_str = f"{a.mean_recovery_rate:.1%} ± {a.std_recovery_rate:.1%}"
+        err_str = f"{a.mean_errors_next_200:.2f} ± {a.std_errors_next_200:.2f}"
+        false_str = f"{a.mean_first_occurrence_reuses:.2f} ({a.total_first_occurrence_reuses})"
+        lines.append(
+            f"{a.selector_name:<32} {recov_str:>18} {false_str:>11} "
+            f"{err_str:>19} {a.mean_python_usage_rate:>7.0%} {a.mean_latency_ms:>9.1f}"
+        )
+    return "\n".join(lines)
