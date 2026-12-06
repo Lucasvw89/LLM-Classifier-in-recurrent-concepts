@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -151,6 +152,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--quantization", type=str, default=None, help="Quantization metadata (e.g. Q4_K_M, bf16).")
     parser.add_argument("--num-ctx", type=int, default=None, help="Configured local context window metadata.")
     parser.add_argument("--hardware", type=str, default=None, help="Local hardware metadata (e.g. 1xRTX4090).")
+    parser.add_argument("--quiet", action="store_true", help="Suppress live per-decision progress output.")
     parser.add_argument("--output-dir", type=str, default="runs", help="Directory for logs and summaries.")
     return parser
 
@@ -187,7 +189,17 @@ def _build_selectors(
             )
         )
     elif args.llm_backend == "openai":
-        api_key = os.environ.get(args.api_key_env) or "local-no-key"
+        raw_key = os.environ.get(args.api_key_env, "").strip()
+        is_local = bool(
+            args.base_url
+            and any(host in args.base_url for host in ("localhost", "127.0.0.1", "0.0.0.0"))
+        )
+        if not raw_key and not is_local:
+            raise SystemExit(
+                f"Error: environment variable '{args.api_key_env}' is not set or empty. "
+                f"Export it in this terminal first (e.g. export {args.api_key_env}='...')."
+            )
+        api_key = raw_key or "local-no-key"
         client = OpenAICompatibleClient(
             model=args.model,
             base_url=args.base_url,
@@ -360,6 +372,7 @@ def main(argv: list[str] | None = None) -> int:
                 eval_horizon=args.eval_horizon,
                 history_sample_size=args.history_size,
                 checkpoint_dir=out_path,
+                progress_stream=None if args.quiet else sys.stderr,
             )
 
             reported_versions = sorted(

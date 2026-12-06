@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import asdict, dataclass
-from typing import Any, Callable
+from typing import Any, Callable, TextIO
 
 from llm_drift_selector.classifiers.base import (
     ClassifierFactory,
@@ -99,6 +99,7 @@ def run_experiment1(
     classifier_factory: ClassifierFactory | None = None,
     existing_records: dict[tuple[str, int], DecisionLogRecord] | None = None,
     on_decision: Callable[[DecisionLogRecord], None] | None = None,
+    progress_stream: TextIO | None = None,
 ) -> tuple[list[DecisionLogRecord], list[SelectorSummary]]:
     """Run Experiment 1 (oracle drift timing) across all selectors on the exact same stream.
 
@@ -117,6 +118,16 @@ def run_experiment1(
     snapshots: list[ClassifierSnapshot] = []
     seen_contexts: set[str] = set()
     decision_logs: list[DecisionLogRecord] = []
+
+    total_drifts = max(0, len(stream.blocks) - 1)
+    total_decisions = total_drifts * len(selectors)
+    step_idx = 0
+    if progress_stream is not None:
+        progress_stream.write(
+            f"[{stream.dataset_name} | seed={stream.seed} | w={window_size}] "
+            f"{len(stream.blocks)} blocks ({total_drifts} drifts x {len(selectors)} selectors = {total_decisions} decisions)\n"
+        )
+        progress_stream.flush()
 
     for block in stream.blocks:
         block_examples = records_by_block[block.block_index]
@@ -150,10 +161,25 @@ def run_experiment1(
                 )
 
             for selector in selectors:
+                step_idx += 1
                 cache_key = (selector.name, block.block_index)
                 if cache_key in cached:
-                    decision_logs.append(cached[cache_key])
+                    cached_rec = cached[cache_key]
+                    decision_logs.append(cached_rec)
+                    if progress_stream is not None:
+                        progress_stream.write(
+                            f"  [{step_idx}/{total_decisions}] blk={block.block_index}/{total_drifts} "
+                            f"{selector.name}: [cached] {cached_rec.action} (err200={cached_rec.errors_next_200})\n"
+                        )
+                        progress_stream.flush()
                     continue
+
+                if progress_stream is not None:
+                    progress_stream.write(
+                        f"  [{step_idx}/{total_decisions}] blk={block.block_index}/{total_drifts} "
+                        f"({len(snapshots)} cands) {selector.name} ... "
+                    )
+                    progress_stream.flush()
 
                 assert request is not None
                 decision = selector.select(request)
@@ -217,6 +243,14 @@ def run_experiment1(
                     model_version=decision.model_version,
                 )
                 decision_logs.append(record)
+                if progress_stream is not None:
+                    total_tok = record.prompt_tokens + record.completion_tokens
+                    fb_tag = " [FALLBACK]" if record.fallback_used else ""
+                    progress_stream.write(
+                        f"{record.action} ({record.latency_ms:.0f}ms, py={record.python_exec_count}, "
+                        f"tok={total_tok}, err200={record.errors_next_200}){fb_tag}\n"
+                    )
+                    progress_stream.flush()
                 if on_decision is not None:
                     on_decision(record)
 

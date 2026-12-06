@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -151,3 +152,40 @@ def test_checkpoint_and_resume_skips_completed_decisions(tmp_path: Path) -> None
     )
     assert calls["count"] == 0
     assert res2.decision_logs == res1.decision_logs
+
+
+def test_progress_stream_reports_live_and_cached_steps(tmp_path: Path) -> None:
+    buf1 = StringIO()
+    ckpt_dir = tmp_path / "prog_ckpt"
+    selectors = [AlwaysNewSelector()]
+
+    run_experiment1_multi_seed(
+        dataset_name="STAGGER",
+        split_name="dev",
+        seeds=[101],
+        stream_builder=lambda s: build_stagger_stream(sequence=["A", "B", "A"], block_size=300, seed=s),
+        selectors=selectors,
+        window_size=32,
+        eval_horizon=200,
+        checkpoint_dir=ckpt_dir,
+        progress_stream=buf1,
+    )
+    out1 = buf1.getvalue()
+    assert "Seed 1/1 (seed=101, dataset=STAGGER, w=32)" in out1
+    assert "[1/2] blk=1/2" in out1
+    assert "[2/2] blk=2/2" in out1
+    assert "baseline_always_new ... NEW" in out1
+
+    buf2 = StringIO()
+    run_experiment1_multi_seed(
+        dataset_name="STAGGER",
+        split_name="dev",
+        seeds=[101],
+        stream_builder=lambda s: build_stagger_stream(sequence=["A", "B", "A"], block_size=300, seed=s),
+        selectors=selectors,
+        window_size=32,
+        eval_horizon=200,
+        checkpoint_dir=ckpt_dir,
+        progress_stream=buf2,
+    )
+    assert "[cached]" in buf2.getvalue()

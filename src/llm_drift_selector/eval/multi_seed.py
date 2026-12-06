@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, Sequence, TextIO
 
 import numpy as np
 
@@ -80,6 +80,7 @@ def run_experiment1_multi_seed(
     history_sample_size: int = 32,
     classifier_factory: ClassifierFactory | None = None,
     checkpoint_dir: Path | None = None,
+    progress_stream: TextIO | None = None,
 ) -> MultiSeedResult:
     """Execute Experiment 1 across multiple seeds, keeping identical streams across selectors.
 
@@ -107,7 +108,12 @@ def run_experiment1_multi_seed(
     all_logs: list[DecisionLogRecord] = []
     per_seed_rows: list[PerSeedSummaryRow] = []
 
-    for seed in seeds:
+    for seed_idx, seed in enumerate(seeds, start=1):
+        if progress_stream is not None:
+            progress_stream.write(
+                f"\n=== Seed {seed_idx}/{len(seeds)} (seed={seed}, dataset={dataset_name}, w={window_size}) ===\n"
+            )
+            progress_stream.flush()
         stream = stream_builder(seed)
         logs, summaries = run_experiment1(
             stream=stream,
@@ -118,6 +124,7 @@ def run_experiment1_multi_seed(
             classifier_factory=classifier_factory,
             existing_records=cached_by_seed.get(seed),
             on_decision=on_decision_cb,
+            progress_stream=progress_stream,
         )
         all_logs.extend(logs)
         for s in summaries:
