@@ -192,6 +192,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-tokens", type=int, default=1024, help="Max completion tokens per turn.")
     parser.add_argument("--llm-timeout", type=float, default=60.0, help="Request timeout (seconds) per LLM turn.")
     parser.add_argument("--llm-retries", type=int, default=5, help="Max retries for transient LLM errors.")
+    parser.add_argument("--rpm", type=float, default=None, help="Optional client-side rate limit in requests per minute (RPM).")
+    parser.add_argument("--tpm", type=int, default=None, help="Optional client-side rate limit in tokens per minute (TPM).")
+    parser.add_argument(
+        "--min-request-interval",
+        type=float,
+        default=0.0,
+        help="Optional minimum delay (seconds) between consecutive LLM API requests.",
+    )
     parser.add_argument("--max-python-execs", type=int, default=4, help="Maximum Python executions per decision.")
     parser.add_argument("--python-timeout", type=float, default=5.0, help="Timeout (seconds) per sandbox Python execution.")
     parser.add_argument(
@@ -273,6 +281,10 @@ def _build_selectors(
             max_tokens=args.max_tokens,
             timeout_sec=args.llm_timeout,
             max_retries=args.llm_retries,
+            rpm_limit=args.rpm,
+            tpm_limit=args.tpm,
+            min_request_interval_sec=args.min_request_interval,
+            status_stream=None if args.quiet else sys.stderr,
         )
         safe_model = args.model.replace("/", "_")
         selectors.append(
@@ -527,6 +539,9 @@ def main(argv: list[str] | None = None) -> int:
                         "model": args.model,
                         "reported_model_versions": reported_versions,
                         "base_url": args.base_url,
+                        "rpm_limit": args.rpm,
+                        "tpm_limit": args.tpm,
+                        "min_request_interval_sec": args.min_request_interval,
                         "local_inference": local_inference or None,
                     },
                     result=exp2_res,
@@ -584,6 +599,9 @@ def main(argv: list[str] | None = None) -> int:
                     "temperature": args.temperature,
                     "max_tokens": args.max_tokens,
                     "llm_timeout_sec": args.llm_timeout,
+                    "rpm_limit": args.rpm,
+                    "tpm_limit": args.tpm,
+                    "min_request_interval_sec": args.min_request_interval,
                     "max_python_execs": args.max_python_execs,
                     "python_timeout_sec": args.python_timeout,
                     "local_inference": local_inference or None,

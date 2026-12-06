@@ -112,6 +112,7 @@ Cada execução já gera automaticamente `report.md`, `tables.tex`, CSVs e JSONs
 ---
 
 ### Flags úteis de CLI
+- `--rpm <N>` / `--tpm <N>` / `--min-request-interval <S>`: limita a taxa de requisições/minuto, tokens/minuto ou intervalo mínimo (s) no cliente antes de disparar chamadas, evitando `429` em chaves gratuitas.
 - `--float-decimals {2,3}`: reduz tokens em prompts tabulares do AQT (`2` economiza ~15–20% em `w=128`).
 - `--quiet`: suprime o log de progresso ao vivo por decisão.
 - `--max-python-execs` / `--python-timeout`: controla orçamento e tempo do sandbox Python.

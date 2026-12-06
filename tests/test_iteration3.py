@@ -224,3 +224,51 @@ def test_progress_stream_reports_live_and_cached_steps(tmp_path: Path) -> None:
         progress_stream=buf2,
     )
     assert "[cached]" in buf2.getvalue()
+
+
+def test_openai_client_rate_limiter_enforces_rpm_tpm_and_interval() -> None:
+    fake_now = {"t": 100.0}
+    sleeps: list[float] = []
+
+    def fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        fake_now["t"] += sec
+
+    class OkCompletions:
+        def create(self, **kwargs):
+            return SimpleNamespace(
+                model="gemini-3.8-flash",
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"action":"NEW"}'))],
+                usage=SimpleNamespace(prompt_tokens=600, completion_tokens=50),
+            )
+
+    sdk = SimpleNamespace(chat=SimpleNamespace(completions=OkCompletions()))
+
+    # Test RPM limit = 2 requests per 60s + min_request_interval = 2s
+    client_rpm = OpenAICompatibleClient(
+        model="gemini-3.8-flash",
+        rpm_limit=2,
+        min_request_interval_sec=2.0,
+        client_override=sdk,
+        sleep_fn=fake_sleep,
+        clock_fn=lambda: fake_now["t"],
+    )
+    client_rpm.chat([{"role": "user", "content": "hi"}])  # t=100.0
+    client_rpm.chat([{"role": "user", "content": "hi"}])  # waits 2s -> t=102.0
+    client_rpm.chat([{"role": "user", "content": "hi"}])  # RPM full -> waits until t=160.0 (58s)
+    assert sleeps == [2.0, 58.0]
+
+    # Test TPM limit = 1000 tokens per 60s
+    fake_now["t"] = 200.0
+    sleeps.clear()
+    client_tpm = OpenAICompatibleClient(
+        model="gemini-3.8-flash",
+        tpm_limit=1000,
+        client_override=sdk,
+        sleep_fn=fake_sleep,
+        clock_fn=lambda: fake_now["t"],
+    )
+    client_tpm.chat([{"role": "user", "content": "x" * 300}])  # records 650 tokens at t=200.0
+    # Next request estimates 400 tokens (1200 chars // 3); 650+400 > 1000 -> sleeps 60.0s
+    client_tpm.chat([{"role": "user", "content": "x" * 1200}])
+    assert sleeps == [60.0]

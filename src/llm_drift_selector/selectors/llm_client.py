@@ -3,8 +3,9 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections import deque
 from dataclasses import dataclass
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Protocol, TextIO
 
 
 @dataclass(frozen=True)
@@ -75,15 +76,28 @@ class OpenAICompatibleClient:
         timeout_sec: float = 60.0,
         max_retries: int = 3,
         retry_backoff_sec: float = 1.0,
+        rpm_limit: float | None = None,
+        tpm_limit: int | None = None,
+        min_request_interval_sec: float = 0.0,
         client_override: Any | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+        status_stream: TextIO | None = None,
     ) -> None:
         self.model = model
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.max_retries = max(0, max_retries)
         self.retry_backoff_sec = retry_backoff_sec
+        self.rpm_limit = rpm_limit if (rpm_limit is not None and rpm_limit > 0) else None
+        self.tpm_limit = tpm_limit if (tpm_limit is not None and tpm_limit > 0) else None
+        self.min_request_interval_sec = max(0.0, min_request_interval_sec)
         self._sleep_fn = sleep_fn
+        self._clock_fn = clock_fn
+        self._status_stream = status_stream
+        self._req_timestamps: deque[float] = deque()
+        self._token_usage_window: deque[tuple[float, int]] = deque()
+        self._last_req_ts: float | None = None
 
         if client_override is not None:
             self._client = client_override
@@ -96,9 +110,78 @@ class OpenAICompatibleClient:
                 timeout=timeout_sec,
             )
 
+    def _prune_windows(self, now: float) -> None:
+        cutoff = now - 60.0
+        while self._req_timestamps and self._req_timestamps[0] <= cutoff:
+            self._req_timestamps.popleft()
+        while self._token_usage_window and self._token_usage_window[0][0] <= cutoff:
+            self._token_usage_window.popleft()
+
+    @staticmethod
+    def _estimate_prompt_tokens(messages: list[dict[str, str]]) -> int:
+        chars = sum(len(m.get("content", "")) for m in messages)
+        return max(1, chars // 3)
+
+    def _wait_for_rate_limits(self, estimated_tokens: int) -> None:
+        while True:
+            now = self._clock_fn()
+            self._prune_windows(now)
+            wait_sec = 0.0
+            reasons: list[str] = []
+
+            if self.min_request_interval_sec > 0 and self._last_req_ts is not None:
+                gap = (self._last_req_ts + self.min_request_interval_sec) - now
+                if gap > wait_sec:
+                    wait_sec = gap
+                    reasons.append(f"interval {self.min_request_interval_sec:.1f}s")
+
+            if self.rpm_limit is not None:
+                # Enforce at most `rpm_limit` requests in any 60s sliding window.
+                max_reqs = max(1, int(self.rpm_limit))
+                if len(self._req_timestamps) >= max_reqs:
+                    rpm_wait = (self._req_timestamps[0] + 60.0) - now
+                    if rpm_wait > wait_sec:
+                        wait_sec = rpm_wait
+                        reasons.append(f"RPM {len(self._req_timestamps)}/{self.rpm_limit:g}")
+
+            if self.tpm_limit is not None and self._token_usage_window:
+                used_tokens = sum(tok for _, tok in self._token_usage_window)
+                if used_tokens + estimated_tokens > self.tpm_limit:
+                    # Find earliest timestamp expiration that drops usage low enough.
+                    needed_to_free = (used_tokens + estimated_tokens) - self.tpm_limit
+                    freed = 0
+                    target_ts = self._token_usage_window[-1][0]
+                    for ts, tok in self._token_usage_window:
+                        freed += tok
+                        target_ts = ts
+                        if freed >= needed_to_free:
+                            break
+                    tpm_wait = (target_ts + 60.0) - now
+                    if tpm_wait > wait_sec:
+                        wait_sec = tpm_wait
+                        reasons.append(f"TPM {used_tokens}+{estimated_tokens}/{self.tpm_limit}")
+
+            if wait_sec <= 0.0:
+                return
+            if self._status_stream is not None:
+                self._status_stream.write(
+                    f"[rate-limit {', '.join(reasons)}: sleeping {wait_sec:.1f}s] "
+                )
+                self._status_stream.flush()
+            self._sleep_fn(wait_sec)
+
+    def _record_usage(self, now: float, tokens: int) -> None:
+        self._last_req_ts = now
+        self._req_timestamps.append(now)
+        if tokens > 0:
+            self._token_usage_window.append((now, tokens))
+
     def chat(self, messages: list[dict[str, str]]) -> LLMResponse:
+        est_tokens = self._estimate_prompt_tokens(messages)
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
+            self._wait_for_rate_limits(est_tokens)
+            req_ts = self._clock_fn()
             start = time.perf_counter()
             try:
                 resp = self._client.chat.completions.create(
@@ -110,20 +193,30 @@ class OpenAICompatibleClient:
                 latency_ms = (time.perf_counter() - start) * 1000.0
                 text = resp.choices[0].message.content or ""
                 usage = resp.usage
+                p_tok = int(usage.prompt_tokens) if usage else 0
+                c_tok = int(usage.completion_tokens) if usage else 0
+                total_tok = (p_tok + c_tok) if (p_tok + c_tok) > 0 else est_tokens
+                self._record_usage(req_ts, total_tok)
                 reported = getattr(resp, "model", None) or self.model
                 return LLMResponse(
                     text=text,
-                    prompt_tokens=int(usage.prompt_tokens) if usage else 0,
-                    completion_tokens=int(usage.completion_tokens) if usage else 0,
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
                     latency_ms=latency_ms,
                     reported_model=str(reported),
                 )
             except Exception as exc:
+                self._record_usage(req_ts, 0)
                 last_exc = exc
                 if attempt >= self.max_retries or not _is_retryable_error(exc):
                     raise
                 delay = _retry_delay_seconds(exc, attempt, self.retry_backoff_sec)
                 if delay > 0:
+                    if self._status_stream is not None:
+                        self._status_stream.write(
+                            f"[retry {attempt + 1}/{self.max_retries} after {type(exc).__name__}: sleeping {delay:.1f}s] "
+                        )
+                        self._status_stream.flush()
                     self._sleep_fn(delay)
 
         assert last_exc is not None
