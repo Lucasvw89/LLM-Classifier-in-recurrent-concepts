@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from llm_drift_selector.eval.experiment1 import DecisionLogRecord, SelectorSummary
     from llm_drift_selector.eval.multi_seed import MultiSeedResult, MultiSeedSummary
+    from llm_drift_selector.eval.paired import PairedDifferenceRow
 
 
 def _write_csv(path: Path, items: list[Any]) -> None:
@@ -78,7 +79,7 @@ def save_multi_seed_artifacts(
     config: dict[str, Any],
     result: MultiSeedResult,
 ) -> Path:
-    """Persist multi-seed decision logs, per-seed summaries, and aggregated stats."""
+    """Persist multi-seed decision logs, per-seed summaries, aggregated stats, and paired diffs."""
     output_dir.mkdir(parents=True, exist_ok=True)
 
     meta = {"timestamp_utc": datetime.now(timezone.utc).isoformat(), **config}
@@ -94,6 +95,12 @@ def save_multi_seed_artifacts(
         json.dumps([asdict(a) for a in result.aggregated], indent=2),
         encoding="utf-8",
     )
+    if result.paired_differences:
+        _write_csv(output_dir / "paired_differences.csv", result.paired_differences)
+        (output_dir / "paired_differences.json").write_text(
+            json.dumps([asdict(p) for p in result.paired_differences], indent=2),
+            encoding="utf-8",
+        )
     return output_dir
 
 
@@ -121,7 +128,7 @@ def format_multi_seed_table(aggregated: list[MultiSeedSummary]) -> str:
     """Render a compact terminal summary table across multiple seeds."""
     header = (
         f"{'Selector':<32} {'Recov (mean±std)':>18} {'FalseReuse':>11} "
-        f"{'Err@200 (mean±std)':>19} {'PyRate':>7} {'Lat(ms)':>9}"
+        f"{'Err@200 (mean±std)':>19} {'PyRate':>7} {'Tok/dec':>9} {'Lat(ms)':>9}"
     )
     sep = "-" * len(header)
     lines = [header, sep]
@@ -131,6 +138,32 @@ def format_multi_seed_table(aggregated: list[MultiSeedSummary]) -> str:
         false_str = f"{a.mean_first_occurrence_reuses:.2f} ({a.total_first_occurrence_reuses})"
         lines.append(
             f"{a.selector_name:<32} {recov_str:>18} {false_str:>11} "
-            f"{err_str:>19} {a.mean_python_usage_rate:>7.0%} {a.mean_latency_ms:>9.1f}"
+            f"{err_str:>19} {a.mean_python_usage_rate:>7.0%} "
+            f"{a.mean_tokens_per_decision:>9.0f} {a.mean_latency_ms:>9.1f}"
+        )
+    return "\n".join(lines)
+
+
+def format_paired_table(paired_rows: list[PairedDifferenceRow]) -> str:
+    """Render paired per-seed differences (A - B) with mean and std."""
+    if not paired_rows:
+        return ""
+    header = (
+        f"{'Comparison (A - B)':<54} {'N':>3} {'ΔRecov':>15} "
+        f"{'ΔFalse':>13} {'ΔErr@200':>16} {'ΔTok/dec':>10}"
+    )
+    sep = "-" * len(header)
+    lines = [header, sep]
+    for p in paired_rows:
+        label = f"{p.selector_a} - {p.selector_b}"
+        if len(label) > 54:
+            label = label[:51] + "..."
+        d_rec = f"{p.mean_diff_recovery_rate:+.1%}±{p.std_diff_recovery_rate:.1%}"
+        d_fls = f"{p.mean_diff_first_occurrence_reuses:+.2f}±{p.std_diff_first_occurrence_reuses:.2f}"
+        d_err = f"{p.mean_diff_errors_next_200:+.2f}±{p.std_diff_errors_next_200:.2f}"
+        d_tok = f"{p.mean_diff_tokens_per_decision:+.0f}"
+        lines.append(
+            f"{label:<54} {p.num_paired_seeds:>3} {d_rec:>15} "
+            f"{d_fls:>13} {d_err:>16} {d_tok:>10}"
         )
     return "\n".join(lines)

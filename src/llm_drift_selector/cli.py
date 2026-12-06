@@ -13,8 +13,18 @@ from llm_drift_selector.eval.calibrate import (
     load_calibrated_thresholds,
     save_calibrated_thresholds,
 )
-from llm_drift_selector.eval.multi_seed import run_experiment1_multi_seed
-from llm_drift_selector.logging_utils import format_multi_seed_table, save_multi_seed_artifacts
+from llm_drift_selector.eval.multi_seed import (
+    MultiSeedResult,
+    aggregate_multi_seed_rows,
+    build_per_seed_rows_from_logs,
+    run_experiment1_multi_seed,
+)
+from llm_drift_selector.eval.paired import compute_paired_differences, load_logs_from_run_dirs
+from llm_drift_selector.logging_utils import (
+    format_multi_seed_table,
+    format_paired_table,
+    save_multi_seed_artifacts,
+)
 from llm_drift_selector.selectors.base import Selector
 from llm_drift_selector.selectors.baselines import (
     AlwaysNewSelector,
@@ -147,6 +157,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Existing run directory to resume incrementally from its decisions.jsonl checkpoint.",
+    )
+    parser.add_argument(
+        "--analyze-dirs",
+        type=str,
+        nargs="+",
+        default=None,
+        help="One or more existing run directories to aggregate and compute paired per-seed differences.",
     )
     parser.add_argument("--inference-engine", type=str, default=None, help="Local inference engine metadata (e.g. vllm, ollama).")
     parser.add_argument("--quantization", type=str, default=None, help="Quantization metadata (e.g. Q4_K_M, bf16).")
@@ -290,6 +307,29 @@ def main(argv: list[str] | None = None) -> int:
         print(_format_calibration_table(reports))
         return 0
 
+    if args.analyze_dirs:
+        logs = load_logs_from_run_dirs(args.analyze_dirs)
+        per_seed = build_per_seed_rows_from_logs(logs, split_name="merged")
+        aggregated = aggregate_multi_seed_rows(per_seed, decision_logs=logs)
+        paired = compute_paired_differences(per_seed)
+        analysis_dir = Path(args.output_dir) / f"analysis_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        save_multi_seed_artifacts(
+            output_dir=analysis_dir,
+            config={"analyzed_dirs": args.analyze_dirs},
+            result=MultiSeedResult(
+                decision_logs=logs,
+                per_seed_rows=per_seed,
+                aggregated=aggregated,
+                paired_differences=paired,
+            ),
+        )
+        print(f"Analysis saved to: {analysis_dir}")
+        print(format_multi_seed_table(aggregated))
+        if paired:
+            print("\nPaired per-seed differences (A - B):")
+            print(format_paired_table(paired))
+        return 0
+
     split_name, seeds = _resolve_seeds(args)
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
     calibrated = (
@@ -410,6 +450,9 @@ def main(argv: list[str] | None = None) -> int:
                 f"tau_err={err_tau:.4f}, tau_dist={dist_tau:.4f}] Saved to: {out_path}"
             )
             print(format_multi_seed_table(result.aggregated))
+            if result.paired_differences:
+                print("\nPaired per-seed differences (A - B):")
+                print(format_paired_table(result.paired_differences))
 
     return 0
 
