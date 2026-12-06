@@ -25,6 +25,26 @@ class LLMClient(Protocol):
         ...
 
 
+def _is_rate_limit_error(exc: Exception) -> bool:
+    return type(exc).__name__ == "RateLimitError" or getattr(exc, "status_code", None) == 429
+
+
+def _retry_delay_seconds(exc: Exception, attempt: int, base_backoff: float) -> float:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers:
+        retry_after = headers.get("retry-after") or headers.get("Retry-After")
+        if retry_after is not None:
+            try:
+                return max(0.0, float(retry_after))
+            except ValueError:
+                pass
+    if _is_rate_limit_error(exc):
+        # TPM/RPM buckets typically reset over tens of seconds rather than 1-2s.
+        return max(15.0 * (attempt + 1), base_backoff * (2**attempt))
+    return base_backoff * (2**attempt)
+
+
 def _is_retryable_error(exc: Exception) -> bool:
     name = type(exc).__name__
     if name in {"AuthenticationError", "PermissionDeniedError", "BadRequestError", "NotFoundError"}:
@@ -102,7 +122,7 @@ class OpenAICompatibleClient:
                 last_exc = exc
                 if attempt >= self.max_retries or not _is_retryable_error(exc):
                     raise
-                delay = self.retry_backoff_sec * (2**attempt)
+                delay = _retry_delay_seconds(exc, attempt, self.retry_backoff_sec)
                 if delay > 0:
                     self._sleep_fn(delay)
 

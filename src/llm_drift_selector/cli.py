@@ -139,7 +139,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature.")
     parser.add_argument("--max-tokens", type=int, default=1024, help="Max completion tokens per turn.")
     parser.add_argument("--llm-timeout", type=float, default=60.0, help="Request timeout (seconds) per LLM turn.")
-    parser.add_argument("--llm-retries", type=int, default=3, help="Max retries for transient LLM errors.")
+    parser.add_argument("--llm-retries", type=int, default=5, help="Max retries for transient LLM errors.")
     parser.add_argument("--max-python-execs", type=int, default=4, help="Maximum Python executions per decision.")
     parser.add_argument("--python-timeout", type=float, default=5.0, help="Timeout (seconds) per sandbox Python execution.")
     parser.add_argument(

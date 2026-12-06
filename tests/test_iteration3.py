@@ -32,6 +32,13 @@ def test_strip_reasoning_blocks_and_parse_qwen3_think_tags() -> None:
     assert parsed.action == "REUSE"
     assert parsed.candidate_id == "cand_1a2b"
 
+    fenced_py = '```python\nacc = 0.9\nprint(f"acc: {acc}")\n```'
+    parsed_py = parse_llm_action(fenced_py, valid_candidate_ids={"cand_1a2b"}, allow_python=True)
+    assert parsed_py.action == "PYTHON"
+    assert 'print(f"acc: {acc}")' in (parsed_py.code or "")
+    with pytest.raises(ValueError):
+        parse_llm_action(fenced_py, valid_candidate_ids={"cand_1a2b"}, allow_python=False)
+
 
 def test_prompt_fingerprint_differs_by_mode_and_float_decimals() -> None:
     assert get_prompt_fingerprint(False) != get_prompt_fingerprint(True)
@@ -57,6 +64,9 @@ def test_prompt_fingerprint_differs_by_mode_and_float_decimals() -> None:
 
 
 def test_openai_client_retries_transient_errors_and_captures_reported_model() -> None:
+    class TransientServerError(Exception):
+        status_code = 503
+
     class RateLimitError(Exception):
         status_code = 429
 
@@ -70,7 +80,7 @@ def test_openai_client_retries_transient_errors_and_captures_reported_model() ->
         def create(self, **kwargs):
             attempts["count"] += 1
             if attempts["count"] < 3:
-                raise RateLimitError("rate limited")
+                raise TransientServerError("backend busy")
             return SimpleNamespace(
                 model="qwen3-32b-instruct-fp8",
                 choices=[SimpleNamespace(message=SimpleNamespace(content='{"action":"NEW"}'))],
@@ -90,6 +100,31 @@ def test_openai_client_retries_transient_errors_and_captures_reported_model() ->
     assert sleeps == [0.5, 1.0]
     assert resp.reported_model == "qwen3-32b-instruct-fp8"
     assert resp.prompt_tokens == 120
+
+    # RateLimitError (429) backs off for 15s+ to ride out per-minute TPM/RPM windows.
+    rl_attempts = {"count": 0}
+    rl_sleeps: list[float] = []
+
+    class FakeRateLimitCompletions:
+        def create(self, **kwargs):
+            rl_attempts["count"] += 1
+            if rl_attempts["count"] < 3:
+                raise RateLimitError("tpm limit")
+            return SimpleNamespace(
+                model="gemini-3.5-flash-lite",
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"action":"NEW"}'))],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+            )
+
+    rl_client = OpenAICompatibleClient(
+        model="gemini-3.5-flash-lite",
+        max_retries=3,
+        retry_backoff_sec=0.5,
+        client_override=SimpleNamespace(chat=SimpleNamespace(completions=FakeRateLimitCompletions())),
+        sleep_fn=rl_sleeps.append,
+    )
+    rl_client.chat([{"role": "user", "content": "hi"}])
+    assert rl_sleeps == [15.0, 30.0]
 
     # Non-retryable auth errors fail immediately with 0 retries.
     class FailAuthCompletions:

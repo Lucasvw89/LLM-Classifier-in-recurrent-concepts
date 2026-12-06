@@ -131,6 +131,7 @@ class ParsedAction:
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
+_PYTHON_FENCE_RE = re.compile(r"```(?:python|py)\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 
 
 def strip_reasoning_blocks(raw_text: str) -> str:
@@ -170,7 +171,20 @@ def parse_llm_action(
     allow_python: bool,
 ) -> ParsedAction:
     """Parse and validate a structured action returned by an LLM."""
-    payload = _extract_json_object(raw_text)
+    cleaned = strip_reasoning_blocks(raw_text)
+    try:
+        payload = _extract_json_object(cleaned)
+    except ValueError:
+        if allow_python:
+            py_match = _PYTHON_FENCE_RE.search(cleaned)
+            if py_match and py_match.group(1).strip():
+                return ParsedAction(
+                    action="PYTHON",
+                    code=py_match.group(1).strip(),
+                    reason="Extracted fenced Python code block.",
+                )
+        raise
+
     action_raw = str(payload.get("action", "")).strip().upper()
     reason = str(payload.get("reason", ""))
 
