@@ -96,7 +96,7 @@ def discover_comparison_pairs(
     baseline_names: list[str] = []
 
     for n in names:
-        if n.startswith(BASELINE_PREFIX):
+        if n.startswith(BASELINE_PREFIX) or n.startswith("select_"):
             baseline_names.append(n)
             continue
         llm_names.append(n)

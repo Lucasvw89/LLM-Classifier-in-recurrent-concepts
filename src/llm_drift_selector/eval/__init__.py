@@ -5,11 +5,30 @@ from llm_drift_selector.eval.calibrate import (
     load_calibrated_thresholds,
     save_calibrated_thresholds,
 )
+from llm_drift_selector.eval.detectors import (
+    ADWINErrorDetector,
+    DriftDetector,
+    TwoWindowZTestDetector,
+)
 from llm_drift_selector.eval.experiment1 import (
     DecisionLogRecord,
     SelectorSummary,
     run_experiment1,
     summarize_experiment1,
+)
+from llm_drift_selector.eval.experiment2 import (
+    DEFAULT_EXP2_CALIBRATION_PATH,
+    Exp2DecisionRecord,
+    Exp2MultiSeedSummary,
+    Exp2PairedRow,
+    Exp2PerSeedRow,
+    Exp2Result,
+    calibrate_exp2_adwin,
+    load_exp2_calibration,
+    make_detector,
+    run_experiment2_multi_seed,
+    run_experiment2_selector,
+    save_exp2_calibration,
 )
 from llm_drift_selector.eval.multi_seed import (
     MultiSeedResult,
@@ -25,25 +44,52 @@ from llm_drift_selector.eval.paired import (
     discover_comparison_pairs,
     load_logs_from_run_dirs,
 )
+from llm_drift_selector.eval.report import export_run_report
+from llm_drift_selector.eval.select_runner import (
+    NativeBayesianStateSelector,
+    StepPrediction,
+    run_external_official_select,
+    run_native_bayesian_select,
+)
 
 __all__ = [
+    "ADWINErrorDetector",
+    "DEFAULT_EXP2_CALIBRATION_PATH",
     "DEFAULT_THRESHOLDS_PATH",
     "DecisionLogRecord",
+    "DriftDetector",
+    "Exp2DecisionRecord",
+    "Exp2MultiSeedSummary",
+    "Exp2PairedRow",
+    "Exp2PerSeedRow",
+    "Exp2Result",
     "MultiSeedResult",
     "MultiSeedSummary",
+    "NativeBayesianStateSelector",
     "PairedDifferenceRow",
     "PerSeedSummaryRow",
     "SelectorSummary",
+    "StepPrediction",
     "ThresholdCalibrationReport",
+    "TwoWindowZTestDetector",
     "aggregate_multi_seed_rows",
     "build_per_seed_rows_from_logs",
     "calibrate_dev_thresholds",
+    "calibrate_exp2_adwin",
     "compute_paired_differences",
     "discover_comparison_pairs",
+    "export_run_report",
     "load_calibrated_thresholds",
+    "load_exp2_calibration",
     "load_logs_from_run_dirs",
+    "make_detector",
     "run_experiment1",
     "run_experiment1_multi_seed",
+    "run_experiment2_multi_seed",
+    "run_experiment2_selector",
+    "run_external_official_select",
+    "run_native_bayesian_select",
     "save_calibrated_thresholds",
+    "save_exp2_calibration",
     "summarize_experiment1",
 ]

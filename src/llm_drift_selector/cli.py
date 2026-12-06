@@ -13,6 +13,14 @@ from llm_drift_selector.eval.calibrate import (
     load_calibrated_thresholds,
     save_calibrated_thresholds,
 )
+from llm_drift_selector.eval.experiment2 import (
+    DEFAULT_EXP2_CALIBRATION_PATH,
+    calibrate_exp2_adwin,
+    load_exp2_calibration,
+    make_detector,
+    run_experiment2_multi_seed,
+    save_exp2_calibration,
+)
 from llm_drift_selector.eval.multi_seed import (
     MultiSeedResult,
     aggregate_multi_seed_rows,
@@ -20,9 +28,13 @@ from llm_drift_selector.eval.multi_seed import (
     run_experiment1_multi_seed,
 )
 from llm_drift_selector.eval.paired import compute_paired_differences, load_logs_from_run_dirs
+from llm_drift_selector.eval.report import export_run_report
 from llm_drift_selector.logging_utils import (
+    format_exp2_paired_table,
+    format_exp2_table,
     format_multi_seed_table,
     format_paired_table,
+    save_exp2_artifacts,
     save_multi_seed_artifacts,
 )
 from llm_drift_selector.selectors.base import Selector
@@ -45,9 +57,39 @@ def build_parser() -> argparse.ArgumentParser:
         description="Runner for LLM-based classifier selection in recurring concept drift streams.",
     )
     parser.add_argument(
+        "--experiment",
+        type=int,
+        choices=[1, 2],
+        default=1,
+        help="Experiment protocol: 1 (oracle drifts) or 2 (full stream with drift detector vs SELeCT).",
+    )
+    parser.add_argument(
+        "--detector",
+        choices=["adwin", "ztest"],
+        default="adwin",
+        help="Error-rate drift detector for Experiment 2.",
+    )
+    parser.add_argument(
+        "--adwin-delta",
+        type=float,
+        default=None,
+        help="ADWIN delta for Experiment 2 (defaults to calibrated value in configs/calibrated_exp2.json).",
+    )
+    parser.add_argument(
+        "--exp2-thresholds-file",
+        type=str,
+        default=str(DEFAULT_EXP2_CALIBRATION_PATH),
+        help="Path to calibrated Experiment 2 detector config JSON.",
+    )
+    parser.add_argument("--ztest-window", type=int, default=100, help="Window size per period for TwoWindowZTestDetector.")
+    parser.add_argument("--ztest-alpha", type=float, default=0.01, help="Significance level for TwoWindowZTestDetector.")
+    parser.add_argument("--select-python", type=str, default=None, help="Optional Python executable for official BenHals/SELeCT.")
+    parser.add_argument("--select-repo", type=str, default=None, help="Optional local path to BenHals/SELeCT repository.")
+    parser.add_argument("--no-native-select", action="store_true", help="Skip built-in native Bayesian SELeCT baseline in Exp 2.")
+    parser.add_argument(
         "--calibrate",
         action="store_true",
-        help="Calibrate baseline novelty thresholds on DEV_SEEDS and save them.",
+        help="Calibrate baseline novelty thresholds (Exp 1) or ADWIN delta (Exp 2) on DEV_SEEDS.",
     )
     parser.add_argument(
         "--thresholds-file",
@@ -164,6 +206,12 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         default=None,
         help="One or more existing run directories to aggregate and compute paired per-seed differences.",
+    )
+    parser.add_argument(
+        "--export-report",
+        type=str,
+        default=None,
+        help="Generate report.md and tables.tex inside an existing run directory.",
     )
     parser.add_argument("--inference-engine", type=str, default=None, help="Local inference engine metadata (e.g. vllm, ollama).")
     parser.add_argument("--quantization", type=str, default=None, help="Quantization metadata (e.g. Q4_K_M, bf16).")
@@ -282,8 +330,35 @@ def main(argv: list[str] | None = None) -> int:
     datasets = ["stagger", "aqt"] if args.dataset == "both" else [args.dataset]
     windows = _resolve_windows(args.window_size)
 
+    if args.export_report:
+        md_path, tex_path = export_run_report(args.export_report)
+        print(f"Exported report: {md_path}")
+        print(f"Exported LaTeX tables: {tex_path}")
+        return 0
+
     if args.calibrate:
         dev_seeds = list(args.seeds) if args.seeds else list(DEV_SEEDS)
+        if args.experiment == 2:
+            best_delta, candidates = calibrate_exp2_adwin(
+                dev_seeds=dev_seeds,
+                window_size=windows[0],
+                aqt_path=args.aqt_path,
+            )
+            out_file = save_exp2_calibration(
+                Path(args.exp2_thresholds_file),
+                adwin_delta=best_delta,
+                candidates=candidates,
+                dev_seeds=dev_seeds,
+            )
+            print(f"Calibrated Exp 2 ADWIN delta={best_delta} saved to: {out_file}")
+            for row in candidates:
+                print(
+                    f"  delta={row['delta']:<6} acc={row['mean_prequential_accuracy']:.3f} "
+                    f"err200={row['mean_errors_200_post_real_drift']:.2f} "
+                    f"det_rate={row['mean_detected_drift_rate']:.1%} fa={row['mean_false_alarms']:.2f}"
+                )
+            return 0
+
         stagger_bs = args.block_size or 5000
         thresholds_map, reports = calibrate_dev_thresholds(
             datasets=[ds.upper() for ds in datasets],
@@ -323,6 +398,7 @@ def main(argv: list[str] | None = None) -> int:
                 paired_differences=paired,
             ),
         )
+        export_run_report(analysis_dir)
         print(f"Analysis saved to: {analysis_dir}")
         print(format_multi_seed_table(aggregated))
         if paired:
@@ -396,6 +472,76 @@ def main(argv: list[str] | None = None) -> int:
             dist_tau = float(ds_thresholds.get("statistical_distance", 0.25))
             selectors = _build_selectors(args, err_threshold=err_tau, dist_threshold=dist_tau)
 
+            if args.experiment == 2:
+                adwin_delta = (
+                    args.adwin_delta
+                    if args.adwin_delta is not None
+                    else load_exp2_calibration(args.exp2_thresholds_file)
+                )
+                out_path = (
+                    Path(args.resume_dir)
+                    if args.resume_dir
+                    else Path(args.output_dir) / f"exp2_{ds}_{split_name}_w{win_size}_{args.llm_backend}_{run_id}"
+                )
+                det_factory = lambda _dt=args.detector, _d=adwin_delta: make_detector(
+                    detector_type=_dt,
+                    adwin_delta=_d,
+                    ztest_window=args.ztest_window,
+                    ztest_alpha=args.ztest_alpha,
+                )
+                exp2_res = run_experiment2_multi_seed(
+                    seeds=seeds,
+                    stream_builder=builder,
+                    selectors=selectors,
+                    split_name=split_name,
+                    window_size=win_size,
+                    eval_horizon=args.eval_horizon,
+                    history_sample_size=args.history_size,
+                    detector_factory=det_factory,
+                    include_native_select=not args.no_native_select,
+                    select_python=args.select_python,
+                    select_repo=args.select_repo,
+                    checkpoint_dir=out_path,
+                    progress_stream=None if args.quiet else sys.stderr,
+                )
+                reported_versions = sorted(
+                    {r.model_version for r in exp2_res.decision_logs if r.model_version}
+                )
+                save_exp2_artifacts(
+                    output_dir=out_path,
+                    config={
+                        "experiment": 2,
+                        "dataset": ds_label,
+                        "split": split_name,
+                        "seeds": seeds,
+                        "window_size": win_size,
+                        "eval_horizon": args.eval_horizon,
+                        "history_size": args.history_size,
+                        "detector": args.detector,
+                        "adwin_delta": adwin_delta,
+                        "ztest_window": args.ztest_window,
+                        "ztest_alpha": args.ztest_alpha,
+                        "thresholds": {"best_recent_error": err_tau, "statistical_distance": dist_tau},
+                        "prompt_hashes": prompt_hashes,
+                        "llm_backend": args.llm_backend,
+                        "model": args.model,
+                        "reported_model_versions": reported_versions,
+                        "base_url": args.base_url,
+                        "local_inference": local_inference or None,
+                    },
+                    result=exp2_res,
+                )
+                export_run_report(out_path)
+                print(
+                    f"\n[Exp2 | {ds_label} | split={split_name} | w={win_size} | "
+                    f"detector={args.detector}(delta={adwin_delta})] Saved to: {out_path}"
+                )
+                print(format_exp2_table(exp2_res.aggregated))
+                if exp2_res.paired_differences:
+                    print("\nPaired per-seed differences (A - B):")
+                    print(format_exp2_paired_table(exp2_res.paired_differences))
+                continue
+
             out_path = (
                 Path(args.resume_dir)
                 if args.resume_dir
@@ -444,6 +590,7 @@ def main(argv: list[str] | None = None) -> int:
                 },
                 result=result,
             )
+            export_run_report(out_path)
 
             print(
                 f"\n[{ds_label} | split={split_name} | w={win_size} | seeds={seeds} | "
