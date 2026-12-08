@@ -190,6 +190,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--api-key-env", type=str, default="OPENAI_API_KEY", help="Env var holding API key.")
     parser.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature.")
     parser.add_argument("--max-tokens", type=int, default=1024, help="Max completion tokens per turn.")
+    parser.add_argument(
+        "--reasoning-effort",
+        choices=["none", "low", "medium", "high"],
+        default=None,
+        help="Optional reasoning_effort parameter (for OpenAI reasoning models like gpt-6-sol).",
+    )
     parser.add_argument("--llm-timeout", type=float, default=60.0, help="Request timeout (seconds) per LLM turn.")
     parser.add_argument("--llm-retries", type=int, default=5, help="Max retries for transient LLM errors.")
     parser.add_argument("--rpm", type=float, default=None, help="Optional client-side rate limit in requests per minute (RPM).")
@@ -284,6 +290,7 @@ def _build_selectors(
             rpm_limit=args.rpm,
             tpm_limit=args.tpm,
             min_request_interval_sec=args.min_request_interval,
+            reasoning_effort=args.reasoning_effort,
             status_stream=None if args.quiet else sys.stderr,
         )
         safe_model = args.model.replace("/", "_")
@@ -539,6 +546,7 @@ def main(argv: list[str] | None = None) -> int:
                         "model": args.model,
                         "reported_model_versions": reported_versions,
                         "base_url": args.base_url,
+                        "reasoning_effort": args.reasoning_effort,
                         "rpm_limit": args.rpm,
                         "tpm_limit": args.tpm,
                         "min_request_interval_sec": args.min_request_interval,
@@ -598,6 +606,7 @@ def main(argv: list[str] | None = None) -> int:
                     "base_url": args.base_url,
                     "temperature": args.temperature,
                     "max_tokens": args.max_tokens,
+                    "reasoning_effort": args.reasoning_effort,
                     "llm_timeout_sec": args.llm_timeout,
                     "rpm_limit": args.rpm,
                     "tpm_limit": args.tpm,

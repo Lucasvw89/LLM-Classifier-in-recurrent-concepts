@@ -272,3 +272,56 @@ def test_openai_client_rate_limiter_enforces_rpm_tpm_and_interval() -> None:
     # Next request estimates 400 tokens (1200 chars // 3); 650+400 > 1000 -> sleeps 60.0s
     client_tpm.chat([{"role": "user", "content": "x" * 1200}])
     assert sleeps == [60.0]
+
+
+def test_openai_reasoning_model_params_and_400_adaptation() -> None:
+    seen_kwargs: list[dict] = []
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            seen_kwargs.append(dict(kwargs))
+            return SimpleNamespace(
+                model="gpt-6-sol",
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"action":"NEW"}'))],
+                usage=SimpleNamespace(prompt_tokens=50, completion_tokens=10),
+            )
+
+    client = OpenAICompatibleClient(
+        model="gpt-6-sol",
+        max_tokens=4096,
+        reasoning_effort="low",
+        client_override=SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions())),
+    )
+    client.chat([{"role": "user", "content": "hi"}])
+    assert seen_kwargs[0]["max_completion_tokens"] == 4096
+    assert "max_tokens" not in seen_kwargs[0]
+    assert "temperature" not in seen_kwargs[0]
+    assert seen_kwargs[0]["reasoning_effort"] == "low"
+
+    # Also test auto-adaptation on 400 BadRequestError for custom endpoints
+    class BadRequestError(Exception):
+        status_code = 400
+
+    calls = []
+
+    class StrictCompletions:
+        def create(self, **kwargs):
+            calls.append(dict(kwargs))
+            if "max_tokens" in kwargs or "temperature" in kwargs:
+                raise BadRequestError("Unsupported parameter: 'max_tokens' use 'max_completion_tokens'; 'temperature' unsupported")
+            return SimpleNamespace(
+                model="custom-reasoner",
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"action":"NEW"}'))],
+                usage=SimpleNamespace(prompt_tokens=20, completion_tokens=5),
+            )
+
+    adapt_client = OpenAICompatibleClient(
+        model="custom-reasoner",
+        base_url="https://custom.example/v1",
+        max_tokens=2048,
+        client_override=SimpleNamespace(chat=SimpleNamespace(completions=StrictCompletions())),
+    )
+    adapt_client.chat([{"role": "user", "content": "hi"}])
+    assert len(calls) == 2
+    assert calls[1]["max_completion_tokens"] == 2048
+    assert "temperature" not in calls[1]

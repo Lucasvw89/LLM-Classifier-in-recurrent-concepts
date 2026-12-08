@@ -71,7 +71,7 @@ class OpenAICompatibleClient:
         model: str,
         base_url: str | None = None,
         api_key: str | None = None,
-        temperature: float = 0.0,
+        temperature: float | None = 0.0,
         max_tokens: int = 1024,
         timeout_sec: float = 60.0,
         max_retries: int = 3,
@@ -79,6 +79,8 @@ class OpenAICompatibleClient:
         rpm_limit: float | None = None,
         tpm_limit: int | None = None,
         min_request_interval_sec: float = 0.0,
+        reasoning_effort: str | None = None,
+        use_max_completion_tokens: bool | None = None,
         client_override: Any | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
@@ -92,6 +94,24 @@ class OpenAICompatibleClient:
         self.rpm_limit = rpm_limit if (rpm_limit is not None and rpm_limit > 0) else None
         self.tpm_limit = tpm_limit if (tpm_limit is not None and tpm_limit > 0) else None
         self.min_request_interval_sec = max(0.0, min_request_interval_sec)
+        self.reasoning_effort = reasoning_effort
+
+        is_openai_host = base_url is None or "api.openai.com" in base_url
+        m_low = model.lower()
+        is_reasoning_model = is_openai_host and any(
+            m_low.startswith(prefix) for prefix in ("gpt-6", "gpt-5", "o1", "o3", "o4", "o5")
+        )
+        self._use_max_completion_tokens = (
+            use_max_completion_tokens
+            if use_max_completion_tokens is not None
+            else is_reasoning_model
+        )
+        self._omit_temperature = (
+            temperature is None
+            or (reasoning_effort is not None and reasoning_effort != "none")
+            or (is_reasoning_model and reasoning_effort != "none")
+        )
+
         self._sleep_fn = sleep_fn
         self._clock_fn = clock_fn
         self._status_stream = status_stream
@@ -176,6 +196,32 @@ class OpenAICompatibleClient:
         if tokens > 0:
             self._token_usage_window.append((now, tokens))
 
+    def _build_create_kwargs(self, messages: list[dict[str, str]]) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+        }
+        if self._use_max_completion_tokens:
+            kwargs["max_completion_tokens"] = self.max_tokens
+        else:
+            kwargs["max_tokens"] = self.max_tokens
+        if not self._omit_temperature and self.temperature is not None:
+            kwargs["temperature"] = self.temperature
+        if self.reasoning_effort is not None:
+            kwargs["reasoning_effort"] = self.reasoning_effort
+        return kwargs
+
+    def _adapt_bad_request_params(self, exc: Exception) -> bool:
+        msg = str(exc).lower()
+        adapted = False
+        if "max_tokens" in msg and "max_completion_tokens" in msg and not self._use_max_completion_tokens:
+            self._use_max_completion_tokens = True
+            adapted = True
+        if "temperature" in msg and not self._omit_temperature:
+            self._omit_temperature = True
+            adapted = True
+        return adapted
+
     def chat(self, messages: list[dict[str, str]]) -> LLMResponse:
         est_tokens = self._estimate_prompt_tokens(messages)
         last_exc: Exception | None = None
@@ -184,12 +230,7 @@ class OpenAICompatibleClient:
             req_ts = self._clock_fn()
             start = time.perf_counter()
             try:
-                resp = self._client.chat.completions.create(
-                    model=self.model,
-                    messages=messages,  # type: ignore[arg-type]
-                    temperature=self.temperature,
-                    max_tokens=self.max_tokens,
-                )
+                resp = self._client.chat.completions.create(**self._build_create_kwargs(messages))
                 latency_ms = (time.perf_counter() - start) * 1000.0
                 text = resp.choices[0].message.content or ""
                 usage = resp.usage
@@ -208,6 +249,9 @@ class OpenAICompatibleClient:
             except Exception as exc:
                 self._record_usage(req_ts, 0)
                 last_exc = exc
+                if type(exc).__name__ == "BadRequestError" or getattr(exc, "status_code", None) == 400:
+                    if attempt < self.max_retries and self._adapt_bad_request_params(exc):
+                        continue
                 if attempt >= self.max_retries or not _is_retryable_error(exc):
                     raise
                 delay = _retry_delay_seconds(exc, attempt, self.retry_backoff_sec)
